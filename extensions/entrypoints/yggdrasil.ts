@@ -16,6 +16,5 @@ export default async function yggdrasil(pi: ExtensionAPI) {
 	await load("../code/environment/environment.ts");
 	await load("../tool-output/tool-output-limiter.ts");
 	await load("../session/auto-session-name.ts");
-	await load("../agent-development/prompt-skills.ts");
 	await load("../pi-framework/pi-framework-knowledge.ts");
 }
