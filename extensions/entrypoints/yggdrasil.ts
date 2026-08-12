@@ -6,7 +6,6 @@ export default async function yggdrasil(pi: ExtensionAPI) {
 
 	await load("/home/fkxxyz/pro/fkxxyz/cclover-yggdrasil/adapters/pi/entrypoint/index.ts");
 	await load("../system-prompt/simplify-system-prompt.ts");
-	await load("../system-prompt/load-agents-md.ts");
 	await load("../interaction/interaction.ts");
 	await load("../code/tools/tools.ts");
 	await load("../code/methodology/methodology.ts");
