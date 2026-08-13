@@ -9,5 +9,4 @@ export default async function piWorkspace(pi: ExtensionAPI) {
 	await load("../tool-output/tool-output-limiter.ts");
 	await load("../session/auto-session-name.ts");
 	await load("../agent-development/prompt-skills.ts");
-	await load("../skills/thinking-methodology.ts");
 }
