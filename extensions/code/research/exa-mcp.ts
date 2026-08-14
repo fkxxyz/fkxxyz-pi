@@ -60,10 +60,17 @@ export default async function exaMcpExtension(pi: ExtensionAPI) {
   const client = new Client({ name: "pi-exa", version: "0.1.0" });
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl));
 
-  await client.connect(transport);
-
-  const toolsResult = await client.listTools();
-  const mcpTools = (toolsResult.tools ?? []) as McpTool[];
+  let mcpTools: McpTool[];
+  try {
+    await client.connect(transport);
+    const toolsResult = await client.listTools();
+    mcpTools = (toolsResult.tools ?? []) as McpTool[];
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.warn(`Warning: Exa MCP disabled for this Pi session: could not initialize ${mcpUrl}: ${detail}`);
+    await client.close().catch(() => undefined);
+    return;
+  }
 
   for (const mcpTool of mcpTools) {
     const piToolName = sanitizeToolName(mcpTool.name);
