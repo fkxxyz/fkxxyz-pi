@@ -16,7 +16,7 @@ describe("yggdrasil entrypoint", () => {
 		expect(source).toContain('await load("../code/environment/environment.ts");');
 		expect(source).toContain('await load("../tool-output/tool-output-limiter.ts");');
 		expect(source).toContain('await load("../session/auto-session-name.ts");');
-		expect(source).toContain('await load("../agent-development/prompt-skills.ts");');
+		expect(source).not.toContain("../agent-development/prompt-skills.ts");
 		expect(source).toContain('await load("../pi-framework/pi-framework-knowledge.ts");');
 
 		expect(source).not.toContain("../skills/thinking-methodology.ts");
