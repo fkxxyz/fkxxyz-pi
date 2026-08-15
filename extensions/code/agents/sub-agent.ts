@@ -76,6 +76,7 @@ type PiWebLiveSessionRegistration = {
 };
 
 type PiWebLiveSessionWrapper = {
+  readonly inner: AgentSession;
   sessionId: string;
   sessionFile: string;
   isAlive(): boolean;
@@ -184,6 +185,7 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
   let unsubscribe: (() => void) | undefined;
 
   const wrapper: PiWebLiveSessionWrapper = {
+    inner: run.session,
     get sessionId() {
       return run.session.sessionId;
     },

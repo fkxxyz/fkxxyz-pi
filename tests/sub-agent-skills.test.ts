@@ -17,6 +17,7 @@ let promptedTexts: string[] = [];
 let setModelCalls: any[] = [];
 let setThinkingLevelCalls: any[] = [];
 let childSessionEventHandlers: any[] = [];
+let lastChildSession: any;
 let childBindExtensionCalls: any[] = [];
 let nextSessionStreaming = false;
 let nextPromptBlocker: Promise<void> | undefined;
@@ -115,6 +116,7 @@ mock.module("@earendil-works/pi-coding-agent", () => ({
 			getSteeringMessages: () => [],
 			getFollowUpMessages: () => [],
 		};
+		lastChildSession = session;
 		return {
 			session,
 		};
@@ -169,6 +171,7 @@ async function loadSubAgentExtension(activeTools: string[] = []) {
 	setModelCalls = [];
 	setThinkingLevelCalls = [];
 	childSessionEventHandlers = [];
+	lastChildSession = undefined;
 	childBindExtensionCalls = [];
 	nextChildSessionFile = undefined;
 	nextSessionStreaming = false;
@@ -878,6 +881,9 @@ export default {
 			const wrapper = registry.get("019f5262-95f7-7785-bccc-150b1c6295c0");
 			expect(wrapper).toBeTruthy();
 			expect(wrapper.sessionId).toBe("019f5262-95f7-7785-bccc-150b1c6295c0");
+			expect(wrapper.inner).toBe(lastChildSession);
+			expect(wrapper.inner.sessionId).toBe(wrapper.sessionId);
+			expect(wrapper.inner.sessionManager).toBeTruthy();
 			expect(wrapper.sessionFile).toBe(sessionFile);
 			expect(wrapper.isAlive()).toBe(true);
 			expect(wrapper.isRunning()).toBe(true);
