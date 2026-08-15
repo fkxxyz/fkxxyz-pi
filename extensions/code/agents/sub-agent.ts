@@ -597,21 +597,29 @@ function filterAgentRuntimeExtension<T extends { extensions: unknown[] }>(base: 
 
 
 
-const FORK_SNAPSHOT_PRUNE_ERROR = "fork snapshot pruning failed because parent branch did not end with the current sub_agent fork tool call";
+const FORK_SNAPSHOT_PRUNE_ERROR = "fork snapshot pruning failed because the final assistant tool-call message did not contain the current sub_agent fork tool call";
 
-function pruneCurrentForkToolCall(branchEntries: any[], forkPrompt: string) {
-  const lastEntry = branchEntries[branchEntries.length - 1];
-  const content = lastEntry?.message?.content;
+function pruneForkSnapshot(branchEntries: any[], forkToolCallId: string, forkPrompt: string) {
+  let assistantEntryIndex = -1;
+  for (let index = branchEntries.length - 1; index >= 0; index--) {
+    const entry = branchEntries[index];
+    if (entry?.type === "message" && entry.message?.role === "assistant") {
+      assistantEntryIndex = index;
+      break;
+    }
+  }
 
-  if (lastEntry?.type !== "message" || lastEntry.message?.role !== "assistant" || !Array.isArray(content) || content.length === 0) {
+  const assistantEntry = branchEntries[assistantEntryIndex];
+  const content = assistantEntry?.message?.content;
+  if (assistantEntryIndex < 0 || !Array.isArray(content) || content.length === 0) {
     throw new Error(FORK_SNAPSHOT_PRUNE_ERROR);
   }
 
-  const lastBlock = content[content.length - 1];
-  const toolArguments = lastBlock?.arguments;
+  const currentToolCall = content.find((block: any) => block?.type === "toolCall" && block.id === forkToolCallId);
+  const toolArguments = currentToolCall?.arguments;
   if (
-    lastBlock?.type !== "toolCall" ||
-    lastBlock.name !== "sub_agent" ||
+    !currentToolCall ||
+    currentToolCall.name !== "sub_agent" ||
     !toolArguments ||
     typeof toolArguments !== "object" ||
     Array.isArray(toolArguments) ||
@@ -621,18 +629,21 @@ function pruneCurrentForkToolCall(branchEntries: any[], forkPrompt: string) {
     throw new Error(FORK_SNAPSHOT_PRUNE_ERROR);
   }
 
-  const prunedContent = content.slice(0, -1);
-  if (prunedContent.length === 0) {
-    return branchEntries.slice(0, -1);
-  }
+  // A fork starts from the state before its parent turn executed any tools. This
+  // excludes the current fork, sibling forks, other sibling tool calls, and all
+  // their results. Retain any text/thinking the parent produced in that turn.
+  const prunedContent = content.filter((block: any) => block?.type !== "toolCall");
+  const branchBeforeAssistant = branchEntries.slice(0, assistantEntryIndex);
+  if (prunedContent.length === 0) return branchBeforeAssistant;
 
   return [
-    ...branchEntries.slice(0, -1),
+    ...branchBeforeAssistant,
     {
-      ...lastEntry,
+      ...assistantEntry,
       message: {
-        ...lastEntry.message,
+        ...assistantEntry.message,
         content: prunedContent,
+        ...(assistantEntry.message.stopReason === "toolUse" ? { stopReason: "stop" } : {}),
       },
     },
   ];
@@ -643,6 +654,7 @@ async function createForkBranchSessionFile(input: {
   parentSession: string;
   parentCwd: string;
   forkPrompt: string;
+  forkToolCallId: string;
 }) {
   const leafId = typeof input.sessionManager?.getLeafId === "function" ? input.sessionManager.getLeafId() : undefined;
   const branchEntries = leafId && typeof input.sessionManager?.getBranch === "function"
@@ -654,7 +666,7 @@ async function createForkBranchSessionFile(input: {
     return undefined;
   }
 
-  const prunedBranchEntries = pruneCurrentForkToolCall(branchEntries, input.forkPrompt);
+  const prunedBranchEntries = pruneForkSnapshot(branchEntries, input.forkToolCallId, input.forkPrompt);
 
   await mkdir(sessionDir, { recursive: true });
 
@@ -877,7 +889,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
     return run;
   }
 
-  async function createRun(args: any, ctx: any, projectPath: string, existingRun?: SubAgentRun): Promise<CreateRunResult> {
+  async function createRun(args: any, ctx: any, projectPath: string, existingRun?: SubAgentRun, toolCallId?: string): Promise<CreateRunResult> {
     const requestedAgent = sanitizeOptionalString(args.agent);
     const forkMode = requestedAgent === "fork";
     const genericMode = requestedAgent === "generic";
@@ -930,8 +942,14 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
     let childSessionManager: SessionManager;
 
     if (forkMode) {
-      const branchFile = parentSession
-        ? await createForkBranchSessionFile({ sessionManager: ctx.sessionManager, parentSession, parentCwd: ctx.cwd, forkPrompt: args.prompt })
+      const branchFile = parentSession && toolCallId
+        ? await createForkBranchSessionFile({
+          sessionManager: ctx.sessionManager,
+          parentSession,
+          parentCwd: ctx.cwd,
+          forkPrompt: args.prompt,
+          forkToolCallId: toolCallId,
+        })
         : undefined;
 
       if (!branchFile) {
@@ -1174,7 +1192,7 @@ When continuing an existing session, relative reference_docs paths resolve again
         }
         referenceBlock = referenceDocs.block;
 
-        const created = await createRun(args, ctx, projectPath, run);
+        const created = await createRun(args, ctx, projectPath, run, _toolCallId);
 
         if (!created.ok) {
           return toolText(makeCreateRunFailurePayload(created));

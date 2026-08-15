@@ -1023,7 +1023,7 @@ describe("sub_agent fork mode", () => {
 		}
 	});
 
-	test("prunes the current sub_agent fork tool call from fork branch snapshots", async () => {
+	test("prunes all tool calls from the final assistant tool-call message", async () => {
 		sessionManagerCalls.length = 0;
 		const forkDir = join(tmpdir(), `pi-sub-agent-fork-prune-${Date.now()}`);
 		await mkdir(forkDir, { recursive: true });
@@ -1037,7 +1037,7 @@ describe("sub_agent fork mode", () => {
 
 		try {
 			const result = await tool.execute(
-				"call-prune-fork",
+				"call-1",
 				{ prompt: "do work", agent: "fork", run_in_background: false },
 				undefined,
 				undefined,
@@ -1055,7 +1055,68 @@ describe("sub_agent fork mode", () => {
 		}
 	});
 
-	test("fails fork mode when parent branch does not end with the current fork tool call", async () => {
+	test("starts parallel forks from a snapshot without current-turn tool calls or results", async () => {
+		sessionManagerCalls.length = 0;
+		const forkDir = join(tmpdir(), `pi-sub-agent-fork-parallel-${Date.now()}`);
+		await mkdir(forkDir, { recursive: true });
+		const tool = await loadSubAgentExtension();
+		const parentSessionManager = {
+			getSessionFile: () => join(forkDir, "parent.jsonl"),
+			getSessionDir: () => forkDir,
+			getLeafId: () => "tool-result-bash",
+			getBranch: () => [
+				{ type: "message", id: "user-1", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", message: { role: "user", content: "hello", timestamp: 1 } },
+				{
+					type: "message",
+					id: "assistant-1",
+					parentId: "user-1",
+					timestamp: "2026-01-01T00:00:01.000Z",
+					message: {
+						role: "assistant",
+						content: [
+							{ type: "text", text: "I will delegate this work." },
+							{ type: "toolCall", id: "call-fork-a", name: "sub_agent", arguments: { prompt: "same task", agent: "fork", run_in_background: true } },
+							{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "echo sibling" } },
+							{ type: "toolCall", id: "call-fork-b", name: "sub_agent", arguments: { prompt: "same task", agent: "fork", run_in_background: true } },
+						],
+						stopReason: "toolUse",
+						timestamp: 2,
+					},
+				},
+				{
+					type: "message",
+					id: "tool-result-bash",
+					parentId: "assistant-1",
+					timestamp: "2026-01-01T00:00:02.000Z",
+					message: { role: "toolResult", toolCallId: "call-bash", toolName: "bash", content: [{ type: "text", text: "sibling result" }], isError: false, timestamp: 3 },
+				},
+			],
+		};
+
+		try {
+			const [first, second] = await Promise.all([
+				tool.execute("call-fork-a", { prompt: "same task", agent: "fork", run_in_background: true }, undefined, undefined, { cwd: process.cwd(), sessionManager: parentSessionManager }),
+				tool.execute("call-fork-b", { prompt: "same task", agent: "fork", run_in_background: true }, undefined, undefined, { cwd: process.cwd(), sessionManager: parentSessionManager }),
+			]);
+
+			expect(JSON.parse(first.content[0].text).session_id).toEqual(expect.any(String));
+			expect(JSON.parse(second.content[0].text).session_id).toEqual(expect.any(String));
+			expect(openedSessionFiles).toHaveLength(2);
+
+			for (const sessionFile of openedSessionFiles) {
+				const snapshot = await readFile(sessionFile, "utf8");
+				expect(snapshot).toContain('"text":"I will delegate this work."');
+				expect(snapshot).toContain('"stopReason":"stop"');
+				expect(snapshot).not.toContain('"type":"toolCall"');
+				expect(snapshot).not.toContain('"toolCallId":"call-bash"');
+				expect(snapshot).not.toContain('"toolName":"bash"');
+			}
+		} finally {
+			await rm(forkDir, { recursive: true, force: true });
+		}
+	});
+
+	test("fails fork mode when the final assistant tool-call message lacks the current fork", async () => {
 		sessionManagerCalls.length = 0;
 		lastCreateAgentSessionOptions = undefined;
 		const forkDir = join(tmpdir(), `pi-sub-agent-fork-prune-fail-${Date.now()}`);
@@ -1070,7 +1131,7 @@ describe("sub_agent fork mode", () => {
 
 		try {
 			const result = await tool.execute(
-				"call-prune-fork-fail",
+				"call-1",
 				{ prompt: "do work", agent: "fork", run_in_background: false },
 				undefined,
 				undefined,
@@ -1078,7 +1139,7 @@ describe("sub_agent fork mode", () => {
 			);
 
 			const payload = JSON.parse(result.content[0].text);
-			expect(payload.message ?? payload.error).toContain("fork snapshot pruning failed because parent branch did not end with the current sub_agent fork tool call");
+			expect(payload.message ?? payload.error).toContain("fork snapshot pruning failed because the final assistant tool-call message did not contain the current sub_agent fork tool call");
 			expect(openedSessionFiles).toHaveLength(0);
 			expect(lastCreateAgentSessionOptions).toBeUndefined();
 		} finally {
@@ -1101,7 +1162,7 @@ describe("sub_agent fork mode", () => {
 
 		try {
 			const result = await tool.execute(
-				"call-fork-context",
+				"call-1",
 				{ prompt: "do fork work", agent: "fork", reference_docs: [refDoc], run_in_background: false },
 				undefined,
 				undefined,
@@ -1149,7 +1210,7 @@ describe("sub_agent fork mode", () => {
 
 		try {
 			const created = await tool.execute(
-				"call-fork-context-continue-start",
+				"call-1",
 				{ prompt: "start fork", agent: "fork", run_in_background: false },
 				undefined,
 				undefined,
