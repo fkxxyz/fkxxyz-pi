@@ -365,4 +365,45 @@ export default {
       await rm(projectDir, { recursive: true, force: true });
     }
   });
+
+  test("ignores a workspace agent configured as mainAgent", async () => {
+    const projectDir = join(tmpdir(), `pi-agent-runtime-workspace-main-${Date.now()}`);
+    await mkdir(join(projectDir, ".pi"), { recursive: true });
+    await writeFile(join(projectDir, ".pi", "agents.ts"), `
+export default {
+  mainAgent: "main",
+  agents: {
+    main: {
+      description: "Workspace coordinator",
+      workspace: ".."
+    }
+  }
+};
+`);
+
+    try {
+      const handlers: any[] = [];
+      const notifications: string[] = [];
+      const { default: agentRuntimeExtension } = await import("../extensions/code/agents/agent-runtime.ts");
+      const { loadAgentCatalog } = await import("../extensions/code/agents/agent-catalog.ts");
+      agentRuntimeExtension({
+        on(eventName: string, handler: any) {
+          if (eventName === "before_agent_start") handlers.push(handler);
+        },
+        registerCommand() {},
+      } as never);
+
+      const catalog = await loadAgentCatalog(projectDir);
+      expect(catalog.mainAgent).toBeUndefined();
+      expect(catalog.agents.get("main")?.workspace).toBe("..");
+      expect(catalog.diagnostics).toContain('mainAgent "main" must not reference a workspace agent');
+      expect(await handlers[0]({ systemPrompt: "base prompt" }, {
+        cwd: projectDir,
+        ui: { notify(message: string) { notifications.push(message); } },
+      })).toBeUndefined();
+      expect(notifications).toEqual([]);
+    } finally {
+      await rm(projectDir, { recursive: true, force: true });
+    }
+  });
 });

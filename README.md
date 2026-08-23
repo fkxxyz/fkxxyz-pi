@@ -109,7 +109,7 @@ export default {
 };
 ```
 
-`mainAgent` is injected into normal parent sessions by `extensions/code/agents/agent-runtime.ts`. Child sessions created by the sub-agent extension filter that runtime extension from their resource loader, so sub-agents receive only their requested named-agent prompt and not the main agent prompt.
+`mainAgent` must name a non-workspace agent and is injected into normal parent sessions by `extensions/code/agents/agent-runtime.ts`. An agent with `workspace` starts a child session, so it cannot provide the current parent session's prompt. Child sessions created by the sub-agent extension filter that runtime extension from their resource loader, so sub-agents receive only their requested named-agent prompt and not the main agent prompt.
 
 Each agent needs a `description` for parent-agent selection and exactly one source after merge. The legacy flat shape is still valid:
 

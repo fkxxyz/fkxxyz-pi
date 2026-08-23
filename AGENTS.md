@@ -137,7 +137,7 @@ export default {
 };
 ```
 
-`mainAgent` names the agent prompt injected into normal parent sessions by the agent-runtime extension. The sub-agent extension filters that runtime extension out of child resource loaders, so child sessions do not receive the main agent prompt; they receive only the requested named sub-agent prompt. This separation prevents main-agent delegation instructions from recursively leaking into worker agents.
+`mainAgent` names the non-workspace agent prompt injected into normal parent sessions by the agent-runtime extension. It must not reference an agent with `workspace`: workspace agents start child sessions and cannot provide a prompt for the current parent session. The sub-agent extension filters that runtime extension out of child resource loaders, so child sessions do not receive the main agent prompt; they receive only the requested named sub-agent prompt. This separation prevents main-agent delegation instructions from recursively leaking into worker agents.
 
 Each agent entry should include a `description` for the parent agent and exactly one source after merge. `systemPromptFiles` counts as one source, not one source per file. `systemPromptScript` executes local code, so use it only for trusted scripts that intentionally produce prompt text. The legacy flat shape remains valid for catalogs without a main agent:
 

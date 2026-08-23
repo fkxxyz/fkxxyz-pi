@@ -515,9 +515,12 @@ export default {
 		await mkdir(workspaceDir, { recursive: true });
 		await writeFile(join(projectDir, ".pi", "agents.ts"), `
 export default {
-  helper: {
-    description: "Workspace helper",
-    workspace: ${JSON.stringify(workspaceDir)}
+	mainAgent: "helper",
+  agents: {
+    helper: {
+      description: "Workspace helper",
+      workspace: ${JSON.stringify(workspaceDir)}
+    }
   }
 };
 `);

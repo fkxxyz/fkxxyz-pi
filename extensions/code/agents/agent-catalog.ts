@@ -188,7 +188,7 @@ export async function loadAgentCatalog(projectPath: string, options: LoadAgentCa
   const globalCatalog = await loadAgentsFile(GLOBAL_AGENTS_FILE, { cwd: projectPath, scope: "global" });
   const projectCatalog = await loadAgentsFile(resolve(projectPath, PROJECT_AGENTS_FILE), { cwd: projectPath, scope: "project" });
   const agents = new Map(globalCatalog.agents);
-  const mainAgent = projectCatalog.mainAgent ?? globalCatalog.mainAgent;
+  let mainAgent = projectCatalog.mainAgent ?? globalCatalog.mainAgent;
   const diagnostics = [...globalCatalog.diagnostics, ...projectCatalog.diagnostics];
 
   for (const [name, definition] of projectCatalog.agents) {
@@ -204,8 +204,14 @@ export async function loadAgentCatalog(projectPath: string, options: LoadAgentCa
     }
   }
 
-  if (mainAgent && !agents.has(mainAgent)) {
-    diagnostics.push(`mainAgent "${mainAgent}" is not defined in merged agent catalog`);
+  if (mainAgent) {
+    const mainDefinition = agents.get(mainAgent);
+    if (!mainDefinition) {
+      diagnostics.push(`mainAgent "${mainAgent}" is not defined in merged agent catalog`);
+    } else if (mainDefinition.workspace) {
+      diagnostics.push(`mainAgent "${mainAgent}" must not reference a workspace agent`);
+      mainAgent = undefined;
+    }
   }
 
   if (mainAgent && options.includeMainAgentInAgents === false) {
