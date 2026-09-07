@@ -731,7 +731,7 @@ function buildSubAgentSystemPrompt(input: {
 You are running as delegated recursive sub-agent "${name}".
 Recursion depth: ${input.depth}/${MAX_DEPTH}.
 Complete only the delegated task. Return a concise, useful result to the parent agent.
-You may create further sub-agents with sub_agent when the task can be cleanly split, but never exceed the recursion depth limit.
+Do not delegate this task or a materially equivalent task again unless the parent explicitly authorizes a distinct, bounded subtask. You may create further sub-agents for that authorized split, but never exceed the recursion depth limit.
 </sub_agent_runtime>`;
 
   if (!input.agent || input.systemPrompt === null) return runtimeBlock;
@@ -1095,7 +1095,9 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
     pi.registerTool({
     name: "sub_agent",
     label: "Sub Agent",
-    description: `Prefer delegation when a task is independently executable and a child session can reduce parent context load, isolate work, provide independent review, use specialized agent behavior, run in parallel, filter noisy or large tool output into a compact result, or amortize repeated context transfer.
+    description: `Prefer delegation when a task is independently executable and a child session provides clear incremental value: reduced parent context load, specialized behavior, real parallelism, a distinct evidence source, or compact filtering of noisy output.
+
+Before delegating, define a bounded, non-overlapping child deliverable. Do not delegate the current user task again merely for validation, especially after you have begun substantive analysis or must synthesize the final judgment.
 
 Delegate independent tasks in parallel when this reduces elapsed time or parent-session complexity: separate research questions, isolated file changes, separate code-review areas, independent investigations, alternative implementations, or extracting a small answer from a large/noisy source. Keep dependent work sequential.
 
@@ -1111,12 +1113,10 @@ Agent selection:
 - Use agent="fork" when inherited conversation context is materially needed for an independent task. Fork is a context-inheritance mode, not a specialized worker; if the needed context is short, put it in prompt instead.
 
 Prompt and context transfer:
-- For inherited isolated sub-agents (agent omitted) and fork, give only the delegated task when the parent prompt already supplies the needed operating context.
-- For generic or named isolated sub-agents, make the prompt self-contained enough to execute: state the task, key constraints, and expected result.
-- Use reference_docs when passing document paths is much shorter, faster, or less error-prone than writing the same context into the prompt. Each referenced document should materially reduce prompt length, improve accuracy, or provide exact context the child needs.
+- New generic or named isolated sub-agents do not inherit the current conversation or prior tool results. Give them the context needed to perform the delegated task correctly; use reference_docs for necessary source material.
+- Use agent="fork" for a new independent task that needs current-conversation context. If the needed context is short, include it in the prompt instead.
+- reference_docs and fork are independent: fork transfers conversation history; reference_docs transfers explicit document content. Use both when both are needed; do not attach documents that are not needed.
 - If substantial background will likely be reused across multiple sub-agent calls, consider writing it once to a temporary/reference document and passing that path via reference_docs. This amortizes one documentation cost across repeated delegations.
-- reference_docs and fork are independent optimizations: fork transfers conversation history; reference_docs transfers explicit document content. They can be used together when both help.
-- Do not attach reference documents by default.
 
 Use existing_session_id only to continue the same child session when its accumulated private context matters: continuing its investigation, asking it to refine its own prior result, following up, or correcting work it already performed.
 
@@ -1126,6 +1126,7 @@ When continuing an existing session, relative reference_docs paths resolve again
     promptSnippet: "Create or continue a recursive delegated sub-agent session for independent work",
     promptGuidelines: [
       "Prefer sub_agent for independently executable work with clear payoff: parallelism, isolation, specialized behavior, independent review, context preservation, or filtering noisy output.",
+      "Before calling sub_agent, define its bounded, non-overlapping deliverable and clear incremental payoff; do not delegate the same task merely for validation.",
       "Prefer ordinary isolated delegation by omitting agent; use named agents when descriptions match; use generic as a neutral fallback; use fork only when inherited context is materially needed.",
       "Use reference_docs to reduce repeated or verbose context transfer when path-based context is cheaper or more accurate than prompt text.",
       "Use sub_agent_result to check background delegated work instead of re-running the same task.",
@@ -1294,7 +1295,7 @@ When continuing an existing session, relative reference_docs paths resolve again
   pi.registerTool({
     name: "sub_agent_stop",
     label: "Sub Agent Stop",
-    description: "Use when you need to stop a delegated sub-agent session that is still running or should not continue. This is for halting an existing session, not for checking results.",
+    description: "Use when you need to stop a delegated sub-agent session that is still running or should not continue. This is for halting an existing session, not for checking results. Treat only a returned `stopped` status as confirmation; `not_found` means the stop status could not be verified.",
     parameters: Type.Object({
       session_id: Type.String({ description: "Delegated sub-agent session ID to stop" }),
     }),
