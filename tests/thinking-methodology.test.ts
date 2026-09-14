@@ -7,7 +7,6 @@ describe("code methodology extension", () => {
 		const source = await readFile(resolve("extensions/code/methodology/methodology.ts"), "utf8");
 
 		expect(source).toContain('await load("./brainstorming.ts");');
-		expect(source).toContain('await load("./reasoning.ts");');
 	});
 
 	test("discovers brainstorming skills", async () => {

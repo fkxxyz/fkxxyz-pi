@@ -207,7 +207,6 @@ Useful workspaces include:
 
 - `extensions/code/code.ts` composes the main coding workflow extensions through focused subcategory entrypoints.
 - `extensions/interaction/interaction.ts` composes interaction style and progress-message extensions.
-- `extensions/code/methodology/reasoning.ts` composes reasoning guidance extensions.
 - `extensions/code/agents/sub-agent.ts` adds delegated sub-agent tools.
 - `extensions/code/research/exa-mcp.ts` bridges Exa MCP tools when `exaMcp.url` is configured.
 - `extensions/system-prompt/simplify-system-prompt.ts` simplifies pi's default prompt and blocks image inputs.
