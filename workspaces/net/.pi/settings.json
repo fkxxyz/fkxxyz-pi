@@ -1,0 +1,11 @@
+{
+  "extensions": [
+    "../../../extensions/code/research/exa-mcp.ts",
+    "net-system-prompt.ts",
+    "only-exa-search.ts"
+  ],
+  "enableSkillCommands": false,
+  "compaction": {
+    "enabled": false
+  }
+}
