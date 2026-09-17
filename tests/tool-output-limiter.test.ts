@@ -9,12 +9,12 @@ type ToolResultEvent = {
 	toolName: string;
 	toolCallId: string;
 	input?: unknown;
-	content: Array<{ type: string; text?: string }>;
+	content: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 	isError?: boolean;
 };
 
 type ToolResultPatch = {
-	content?: Array<{ type: string; text?: string }>;
+	content?: Array<{ type: string; text?: string; data?: string; mimeType?: string }>;
 };
 
 const tempRoot = `${tmpdir()}/pi-tool-output-limiter`;
@@ -83,6 +83,20 @@ describe("tool output limiter", () => {
 			toolName: "bash",
 			toolCallId: "call_short",
 			content: [{ type: "text", text: "short output" }],
+		});
+
+		expect(result).toBeUndefined();
+		expect(existsSync(tempRoot)).toBe(false);
+	});
+
+	test("preserves image blocks instead of serializing their base64 data", async () => {
+		const result = await runLimiter({
+			toolName: "read_image",
+			toolCallId: "call_image",
+			content: [
+				{ type: "text", text: "Image loaded." },
+				{ type: "image", data: "A".repeat(30_000), mimeType: "image/jpeg" },
+			],
 		});
 
 		expect(result).toBeUndefined();

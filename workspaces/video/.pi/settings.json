@@ -1,0 +1,16 @@
+{
+  "extensions": [
+    "video-system-prompt.ts",
+    "../../../extensions/code/tools/read-image.ts",
+    "../../../extensions/code/research/exa-mcp.ts",
+    "only-basic-tools.ts"
+  ],
+  "skills": [
+    "../../../skills/hypit",
+    "../../../skills/veo-video-prompting",
+    "../../../skills/veo-video-generation"
+  ],
+  "compaction": {
+    "enabled": true
+  }
+}

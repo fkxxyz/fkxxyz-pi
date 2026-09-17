@@ -17,12 +17,12 @@ const ERROR_TAIL_CHARS = 12_800;
 const OUTPUT_ROOT = join(tmpdir(), "pi-tool-output-limiter");
 const TEXT_ENCODER = new TextEncoder();
 
-type TextContent = { type: string; text?: string };
+type ToolContent = { type: string; text?: string; data?: string; mimeType?: string };
 
 type ToolResultEvent = {
 	toolName: string;
 	toolCallId: string;
-	content: TextContent[];
+	content: ToolContent[];
 	isError?: boolean;
 };
 
@@ -54,7 +54,7 @@ function safeFilePart(value: string): string {
 	return value.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120) || "unknown";
 }
 
-function textFromContent(content: TextContent[]): string {
+function textFromContent(content: ToolContent[]): string {
 	return content
 		.map((part) => (part.type === "text" && typeof part.text === "string" ? part.text : JSON.stringify(part)))
 		.join("\n");
@@ -295,6 +295,10 @@ ${options.previewText}`;
 
 export default function toolOutputLimiter(pi: ExtensionAPI) {
 	pi.on("tool_result", async (event: ToolResultEvent, ctx: { cwd: string }) => {
+		// Tool result images are model input, not printable output. Serializing them would
+		// replace multimodal content with base64 text and prevent visual inspection.
+		if (event.content.some((part) => part.type === "image")) return;
+
 		const original = textFromContent(event.content);
 		if (original.length <= MAX_OUTPUT_CHARS) return;
 
