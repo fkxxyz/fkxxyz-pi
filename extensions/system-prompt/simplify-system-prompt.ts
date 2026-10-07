@@ -27,7 +27,7 @@ export default function simplifySystemPrompt(pi: ExtensionAPI) {
 
 		const cwd = event.systemPromptOptions.cwd;
 		const append = event.systemPromptOptions.appendSystemPrompt?.trim();
-		let systemPrompt = `This conversation is taking place inside pi, a local agent harness, with the current working directory set to ${cwd}.`;
+		let systemPrompt = `This conversation is taking place inside pi, a local agent harness. The session working directory is ${cwd}. Tool calls and shell commands already operate relative to this directory.`;
 
 		const skillsPrompt = formatSkillsForPrompt(event.systemPromptOptions.skills ?? []);
 		if (skillsPrompt) {
