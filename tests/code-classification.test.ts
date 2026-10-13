@@ -22,7 +22,6 @@ describe("code extension classification", () => {
 			"extensions/code/tools/tools.ts",
 			"extensions/code/tools/apply-patch.ts",
 			"extensions/code/tools/lsp-tools.ts",
-			"extensions/code/tools/read-with-line-numbers.ts",
 			"extensions/code/agents/agents.ts",
 			"extensions/code/agents/agent-runtime.ts",
 			"extensions/code/agents/sub-agent.ts",

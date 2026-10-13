@@ -8,5 +8,4 @@ export default async function codeTools(pi: ExtensionAPI) {
 	await load("./apply-patch.ts");
 	await load("./lsp-tools.ts");
 	await load("./read-image.ts");
-	await load("./read-with-line-numbers.ts");
 }

@@ -212,7 +212,6 @@ Useful workspaces include:
 - `extensions/system-prompt/simplify-system-prompt.ts` simplifies pi's default prompt and blocks image inputs.
 - `extensions/tool-policy/disable-basic-tools.ts` removes and hard-blocks the built-in `bash`, `read`, `edit`, and `write` tools.
 - `extensions/tool-policy/limit-search.ts` prepends bundled search wrappers to PATH before agent bash calls. The shared coding tools entrypoint enables a 200ms search budget for `rg`, `find`, `fd`, and `grep`; `--unsafe` permits intentionally slower searches. See [search limits](extensions/tool-policy/search-bin/README.md) and the isolated `workspaces/search-limit-test/` workspace.
-- `extensions/code/tools/read-with-line-numbers.ts` overrides `read` so text output includes 1-based line numbers while preserving offset/limit continuation hints.
 
 ## Git Hygiene
 
