@@ -3,6 +3,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { captureForkCache } from "../extensions/code/agents/fork-cache.ts";
 
 const sessionManagerCalls: string[] = [];
 let createdSessionManager: any;
@@ -13,6 +14,7 @@ let lastCreateAgentSessionOptions: any;
 let nextChildSessionFile: string | undefined;
 let openedSessionFiles: string[] = [];
 let sessionStartHandlers: any[] = [];
+let beforeProviderRequestHandlers: any[] = [];
 let promptedTexts: string[] = [];
 let setModelCalls: any[] = [];
 let setThinkingLevelCalls: any[] = [];
@@ -83,7 +85,11 @@ mock.module("@earendil-works/pi-coding-agent", () => ({
 			autoCompactionEnabled: false,
 			autoRetryEnabled: false,
 			pendingMessageCount: 0,
-			agent: { state: { systemPrompt: "child system", thinkingLevel: options.thinkingLevel ?? "off" } },
+			agent: {
+				state: { systemPrompt: "child system", thinkingLevel: options.thinkingLevel ?? "off" },
+				streamFunction: () => undefined,
+				onPayload: async (payload: any) => payload,
+			},
 			subscribe(handler: any) {
 				childSessionEventHandlers.push(handler);
 				return () => undefined;
@@ -166,6 +172,7 @@ mock.module("typebox", () => ({
 async function loadSubAgentExtension(activeTools: string[] = []) {
 	toolDefinitions = [];
 	sessionStartHandlers = [];
+	beforeProviderRequestHandlers = [];
 	openedSessionFiles = [];
 	promptedTexts = [];
 	setModelCalls = [];
@@ -183,6 +190,7 @@ async function loadSubAgentExtension(activeTools: string[] = []) {
 	await subAgentExtension({
 		on(eventName: string, handler: any) {
 			if (eventName === "session_start") sessionStartHandlers.push(handler);
+			if (eventName === "before_provider_request") beforeProviderRequestHandlers.push(handler);
 		},
 		registerTool(definition: any) {
 			toolDefinitions.push(definition);
@@ -638,7 +646,7 @@ export default {
 		expect(tool.description).not.toContain("no parent/named agent prompt injection");
 		expect(tool.description).toContain("Use agent=\"fork\" when inherited conversation context is materially needed");
 		expect(tool.description).toContain("Fork is a context-inheritance mode, not a specialized worker");
-		expect(tool.description).toContain("reference_docs and fork are independent optimizations");
+		expect(tool.description).toContain("reference_docs and fork are independent: fork transfers conversation history");
 		expect(tool.description).toContain("Use existing_session_id only to continue the same child session");
 		expect(tool.description).toContain("Do not provide project_path or agent with existing_session_id");
 		expect(tool.description).toContain("relative reference_docs paths resolve against that existing session's project path");
@@ -1021,6 +1029,8 @@ describe("sub_agent fork mode", () => {
 			);
 
 			expect(lastResourceLoaderOptions.systemPromptOverride("child base prompt")).toBe("parent fork system prompt");
+			expect(lastResourceLoaderOptions.appendSystemPromptOverride(["child append"])).toEqual([]);
+			expect(promptedTexts[0]).toContain('<sub_agent_runtime>');
 
 			expect(JSON.parse(result.content[0].text)).toEqual({ session_id: expect.any(String), response: "done" });
 			expect(sessionManagerCalls).toContain("getBranch:assistant-1");
@@ -1032,16 +1042,113 @@ describe("sub_agent fork mode", () => {
 		}
 	});
 
-	test("prunes all tool calls from the final assistant tool-call message", async () => {
-		sessionManagerCalls.length = 0;
-		const forkDir = join(tmpdir(), `pi-sub-agent-fork-prune-${Date.now()}`);
+	test("persists the parent Responses prefix and restores it when a fork is reopened", async () => {
+		const forkDir = join(tmpdir(), `pi-sub-agent-fork-cache-${Date.now()}`);
 		await mkdir(forkDir, { recursive: true });
-		const tool = await loadSubAgentExtension();
+		const tool = await loadSubAgentExtension(["read", "sub_agent"]);
+		const model = { provider: "test", id: "test-model", api: "openai-responses" };
+		const parentPayload = {
+			input: [{ role: "developer", content: "effective parent system" }, { role: "user", content: "hello" }],
+			tools: [{ type: "function", name: "read", description: "parent read schema", parameters: { type: "object" } }],
+			prompt_cache_key: "parent-routing-key",
+		};
 		const parentSessionManager = {
 			getSessionFile: () => join(forkDir, "parent.jsonl"),
 			getSessionDir: () => forkDir,
 			getLeafId: () => "assistant-1",
 			getBranch: () => makeParentBranch("do work"),
+		};
+		try {
+			await beforeProviderRequestHandlers[0]({ payload: parentPayload }, { model, getSystemPrompt: () => "effective parent system" });
+			const result = await tool.execute("call-1", { prompt: "do work", agent: "fork", run_in_background: false }, undefined, undefined,
+				{ cwd: process.cwd(), model, getSystemPrompt: () => "effective parent system", sessionManager: parentSessionManager });
+			const sessionID = JSON.parse(result.content[0].text).session_id;
+			expect(sessionID).toEqual(expect.any(String));
+			expect(lastCreateAgentSessionOptions.tools).toEqual(["read", "sub_agent"]);
+			const childPayload = { input: [{ role: "developer", content: "child rewrite" }, { role: "user", content: "hello" }], tools: [], prompt_cache_key: "child-key" };
+			expect(await lastChildSession.agent.onPayload(childPayload, model)).toEqual(parentPayload);
+			const sessionFile = openedSessionFiles[0];
+			const branchEntries = (await readFile(sessionFile, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+			const entries = [...branchEntries, ...lastSessionManager.getEntries()];
+			const metadata = entries.find((entry) => entry.customType === "sub-agent-metadata");
+			expect(metadata.data.forkCache.fields.prompt_cache_key).toBe("parent-routing-key");
+
+			// A fresh extension instance has no live run registry. Supply the persisted
+			// manager state as SessionManager.open would return it on continuation.
+			const reopenedTool = await loadSubAgentExtension();
+			const sdk: any = await import("@earendil-works/pi-coding-agent");
+			const originalOpen = sdk.SessionManager.open;
+			sdk.SessionManager.open = (path: string) => ({ ...makeChildSessionManager("open", path), getEntries: () => entries.slice(1) });
+			try {
+				// Reuse the known short-id directory rather than global session state.
+				const scanProject = join(forkDir, "scan-project");
+				await mkdir(scanProject, { recursive: true });
+				// Normal compact-id lookup uses the encoded cwd surrounded by --.
+				const preferredDir = join("/tmp/pi-agent-dir", "sessions", `--${scanProject.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`);
+				await mkdir(preferredDir, { recursive: true });
+				await writeFile(join(preferredDir, sessionFile.split("/").at(-1)!), entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+				try {
+					const continued = await reopenedTool.execute("continue", { prompt: "continue fork", existing_session_id: sessionID, run_in_background: false }, undefined, undefined, { cwd: scanProject, model });
+					expect(JSON.parse(continued.content[0].text).response).toBe("done");
+					expect(lastResourceLoaderOptions.appendSystemPromptOverride(["append"])).toEqual([]);
+					expect(lastCreateAgentSessionOptions.tools).toEqual(["read", "sub_agent"]);
+					expect(await lastChildSession.agent.onPayload(childPayload, model)).toEqual(parentPayload);
+					expect(promptedTexts).toEqual(["continue fork"]);
+				} finally {
+					await rm(preferredDir, { recursive: true, force: true });
+				}
+			} finally {
+				sdk.SessionManager.open = originalOpen;
+			}
+		} finally {
+			await rm(forkDir, { recursive: true, force: true });
+		}
+	});
+
+	test("restores cache lineage and recursion depth in a fresh nested extension instance", async () => {
+		const forkDir = join(tmpdir(), `pi-sub-agent-nested-cache-${Date.now()}`);
+		await mkdir(forkDir, { recursive: true });
+		await loadSubAgentExtension(["read", "sub_agent"]);
+		const model = { provider: "test", id: "test-model", api: "openai-responses" };
+		const rootPayload = { input: [{ role: "system", content: "root prefix" }], tools: [], prompt_cache_key: "root-key" };
+		const cache = captureForkCache(rootPayload, model, "root prefix", ["read", "sub_agent"]);
+		const manager = {
+			getEntries: () => [{ type: "custom", customType: "sub-agent-metadata", data: { mode: "fork", depth: 2, forkCache: cache } }],
+			getSessionFile: () => join(forkDir, "parent.jsonl"),
+			getSessionDir: () => forkDir,
+			getLeafId: () => "assistant-1",
+			getBranch: () => makeParentBranch("nested work"),
+		};
+		try {
+			await sessionStartHandlers[0]({}, { cwd: forkDir, sessionManager: manager });
+			const rewritten = await beforeProviderRequestHandlers[0]({ payload: { input: [{ role: "system", content: "child rewrite" }], tools: [], prompt_cache_key: "child-key" } },
+				{ model, getSystemPrompt: () => "child rewrite" });
+			expect(rewritten).toEqual(rootPayload);
+			const result = await latestSubAgentTool().execute("call-1", { prompt: "nested work", agent: "fork", run_in_background: false }, undefined, undefined,
+				{ cwd: forkDir, model, getSystemPrompt: () => "child rewrite", sessionManager: manager });
+			expect(JSON.parse(result.content[0].text).response).toBe("done");
+			expect(promptedTexts[0]).toContain("Recursion depth: 3/8.");
+			expect(await lastChildSession.agent.onPayload({ input: [], tools: [], prompt_cache_key: "grandchild-key" }, model)).toEqual(rootPayload);
+		} finally {
+			await rm(forkDir, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves the complete final assistant message and pairs its inherited tool calls", async () => {
+		sessionManagerCalls.length = 0;
+		const forkDir = join(tmpdir(), `pi-sub-agent-fork-prune-${Date.now()}`);
+		await mkdir(forkDir, { recursive: true });
+		const tool = await loadSubAgentExtension();
+		const branch: any[] = makeParentBranch("do work");
+		Object.assign(branch[1].message, { stopReason: "toolUse", api: "openai-responses", provider: "test", model: "test-model" });
+		branch[1].message.content.unshift({ type: "thinking", thinking: "parent thought", thinkingSignature: '{"type":"reasoning","id":"rs_parent","encrypted_content":"opaque"}' });
+		Object.assign(branch[1].message.content[1], { textSignature: '{"id":"msg_parent","phase":"commentary"}' });
+		const original = JSON.stringify(branch);
+		const parentSessionManager = {
+			getSessionFile: () => join(forkDir, "parent.jsonl"),
+			getSessionDir: () => forkDir,
+			getLeafId: () => "assistant-1",
+			getBranch: () => branch,
 		};
 
 		try {
@@ -1056,15 +1163,18 @@ describe("sub_agent fork mode", () => {
 			expect(JSON.parse(result.content[0].text)).toEqual({ session_id: expect.any(String), response: "done" });
 			expect(openedSessionFiles).toHaveLength(1);
 			const branchContents = await readFile(openedSessionFiles[0], "utf8");
-			expect(branchContents).not.toContain('"name":"sub_agent"');
-			expect(branchContents).not.toContain('"type":"toolCall"');
-			expect(branchContents).toContain('"text":"I will fork."');
+			const entries = branchContents.trim().split("\n").map((line) => JSON.parse(line));
+			expect(entries[2]).toEqual(branch[1]);
+			expect(entries[3].parentId).toBe("assistant-1");
+			expect(entries[3].message).toMatchObject({ role: "toolResult", toolCallId: "call-1", toolName: "sub_agent", isError: false });
+			expect(entries[3].message.content[0].text).toContain("This fork does not execute it");
+			expect(JSON.stringify(branch)).toBe(original);
 		} finally {
 			await rm(forkDir, { recursive: true, force: true });
 		}
 	});
 
-	test("starts parallel forks from a snapshot without current-turn tool calls or results", async () => {
+	test("parallel forks retain all current-turn calls with context results instead of sibling execution results", async () => {
 		sessionManagerCalls.length = 0;
 		const forkDir = join(tmpdir(), `pi-sub-agent-fork-parallel-${Date.now()}`);
 		await mkdir(forkDir, { recursive: true });
@@ -1115,10 +1225,15 @@ describe("sub_agent fork mode", () => {
 			for (const sessionFile of openedSessionFiles) {
 				const snapshot = await readFile(sessionFile, "utf8");
 				expect(snapshot).toContain('"text":"I will delegate this work."');
-				expect(snapshot).toContain('"stopReason":"stop"');
-				expect(snapshot).not.toContain('"type":"toolCall"');
-				expect(snapshot).not.toContain('"toolCallId":"call-bash"');
-				expect(snapshot).not.toContain('"toolName":"bash"');
+				expect(snapshot).toContain('"stopReason":"toolUse"');
+				expect(snapshot).not.toContain('"text":"sibling result"');
+				const entries = snapshot.trim().split("\n").map((line) => JSON.parse(line));
+				expect(entries[2]).toEqual(parentSessionManager.getBranch()[1]);
+				const results = entries.slice(3).map((entry) => entry.message);
+				expect(results.map((message) => message.toolCallId)).toEqual(["call-fork-a", "call-bash", "call-fork-b"]);
+				expect(results.every((message) => message.role === "toolResult" && message.content[0].text.includes("This fork does not execute it"))).toBe(true);
+				expect(entries[4].parentId).toBe(entries[3].id);
+				expect(entries[5].parentId).toBe(entries[4].id);
 			}
 		} finally {
 			await rm(forkDir, { recursive: true, force: true });
@@ -1148,7 +1263,7 @@ describe("sub_agent fork mode", () => {
 			);
 
 			const payload = JSON.parse(result.content[0].text);
-			expect(payload.message ?? payload.error).toContain("fork snapshot pruning failed because the final assistant tool-call message did not contain the current sub_agent fork tool call");
+			expect(payload.message ?? payload.error).toContain("fork snapshot failed because the final assistant tool-call message did not contain the current sub_agent fork tool call");
 			expect(openedSessionFiles).toHaveLength(0);
 			expect(lastCreateAgentSessionOptions).toBeUndefined();
 		} finally {
@@ -1185,7 +1300,8 @@ describe("sub_agent fork mode", () => {
 			expect(promptedTexts[0]).toContain("You are a forked sub-agent.");
 			expect(promptedTexts[0]).toContain("All conversation history and tool results that existed before this fork request are inherited context.");
 			expect(promptedTexts[0]).not.toContain("visible sub_agent tool call");
-			expect(promptedTexts[0]).toContain("</forked_subagent_context>\n\n<delegated_task>\ndo fork work\n</delegated_task>");
+			expect(promptedTexts[0]).toContain("</forked_subagent_context>\n\n<sub_agent_runtime>");
+			expect(promptedTexts[0]).toContain("</sub_agent_runtime>\n\n<delegated_task>\ndo fork work\n</delegated_task>");
 		} finally {
 			await rm(forkDir, { recursive: true, force: true });
 		}

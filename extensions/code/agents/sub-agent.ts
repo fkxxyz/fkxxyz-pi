@@ -15,6 +15,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { AgentCatalog, AgentDefinition } from "./agent-catalog.ts";
 import { loadAgentCatalog, resolveAgentSystemPrompt, resolveConfigPath } from "./agent-catalog.ts";
+import { applyForkCache, captureForkCache, installForkCache, type ForkCache } from "./fork-cache.ts";
 
 const AGENT_RUNTIME_EXTENSION_SUFFIX = "/extensions/code/agents/agent-runtime.ts";
 const ACTIVE_AGENT_ENTRY_TYPE = "active-agent";
@@ -64,6 +65,7 @@ type SubAgentRun = {
   session: AgentSession;
   mode: "fork" | "isolated";
   forkContextSent?: boolean;
+  forkRuntimeBlock?: string;
   unsubscribe?: () => void;
   promise?: Promise<void>;
   updateCallback?: (partialResult: { content: Array<{ type: "text"; text: string }>; details: AgentResultPayload }) => void;
@@ -145,6 +147,11 @@ type SubAgentToolPayload =
 // Used only to pass recursion depth into auto-loaded nested extension instances.
 // The run registry itself intentionally stays inside each extension instance.
 const depthContext = new AsyncLocalStorage<number>();
+
+function getSubAgentMetadata(sessionManager: any) {
+  const entries = sessionManager?.getEntries?.() ?? [];
+  return [...entries].reverse().find((entry: any) => entry.type === "custom" && entry.customType === "sub-agent-metadata")?.data;
+}
 
 function notifyPiWebRunningChange() {
   const state = globalThis as PiWebGlobalState;
@@ -599,9 +606,9 @@ function filterAgentRuntimeExtension<T extends { extensions: unknown[] }>(base: 
 
 
 
-const FORK_SNAPSHOT_PRUNE_ERROR = "fork snapshot pruning failed because the final assistant tool-call message did not contain the current sub_agent fork tool call";
+const FORK_SNAPSHOT_ERROR = "fork snapshot failed because the final assistant tool-call message did not contain the current sub_agent fork tool call";
 
-function pruneForkSnapshot(branchEntries: any[], forkToolCallId: string, forkPrompt: string) {
+function buildForkSnapshot(branchEntries: any[], forkToolCallId: string, forkPrompt: string) {
   let assistantEntryIndex = -1;
   for (let index = branchEntries.length - 1; index >= 0; index--) {
     const entry = branchEntries[index];
@@ -614,7 +621,7 @@ function pruneForkSnapshot(branchEntries: any[], forkToolCallId: string, forkPro
   const assistantEntry = branchEntries[assistantEntryIndex];
   const content = assistantEntry?.message?.content;
   if (assistantEntryIndex < 0 || !Array.isArray(content) || content.length === 0) {
-    throw new Error(FORK_SNAPSHOT_PRUNE_ERROR);
+    throw new Error(FORK_SNAPSHOT_ERROR);
   }
 
   const currentToolCall = content.find((block: any) => block?.type === "toolCall" && block.id === forkToolCallId);
@@ -628,27 +635,35 @@ function pruneForkSnapshot(branchEntries: any[], forkToolCallId: string, forkPro
     toolArguments.agent !== "fork" ||
     toolArguments.prompt !== forkPrompt
   ) {
-    throw new Error(FORK_SNAPSHOT_PRUNE_ERROR);
+    throw new Error(FORK_SNAPSHOT_ERROR);
   }
 
-  // A fork starts from the state before its parent turn executed any tools. This
-  // excludes the current fork, sibling forks, other sibling tool calls, and all
-  // their results. Retain any text/thinking the parent produced in that turn.
-  const prunedContent = content.filter((block: any) => block?.type !== "toolCall");
-  const branchBeforeAssistant = branchEntries.slice(0, assistantEntryIndex);
-  if (prunedContent.length === 0) return branchBeforeAssistant;
-
-  return [
-    ...branchBeforeAssistant,
-    {
-      ...assistantEntry,
+  // Preserve the complete assistant response, including tool calls and opaque
+  // signatures. Close its calls with child-only context results so providers
+  // receive paired calls without executing any inherited parent tools. Taking
+  // the snapshot through the assistant also isolates it from sibling results
+  // that might arrive while parallel forks are being created.
+  const snapshot = branchEntries.slice(0, assistantEntryIndex + 1);
+  let parentId = assistantEntry.id;
+  for (const toolCall of content.filter((block: any) => block?.type === "toolCall")) {
+    const id = randomUUID().slice(0, 8);
+    snapshot.push({
+      type: "message",
+      id,
+      parentId,
+      timestamp: new Date().toISOString(),
       message: {
-        ...assistantEntry.message,
-        content: prunedContent,
-        ...(assistantEntry.message.stopReason === "toolUse" ? { stopReason: "stop" } : {}),
+        role: "toolResult",
+        toolCallId: toolCall.id,
+        toolName: toolCall.name,
+        content: [{ type: "text", text: "Inherited parent-session tool call. This fork does not execute it; its real result belongs to the parent session." }],
+        isError: false,
+        timestamp: Date.now(),
       },
-    },
-  ];
+    });
+    parentId = id;
+  }
+  return snapshot;
 }
 
 async function createForkBranchSessionFile(input: {
@@ -668,7 +683,7 @@ async function createForkBranchSessionFile(input: {
     return undefined;
   }
 
-  const prunedBranchEntries = pruneForkSnapshot(branchEntries, input.forkToolCallId, input.forkPrompt);
+  const snapshotEntries = buildForkSnapshot(branchEntries, input.forkToolCallId, input.forkPrompt);
 
   await mkdir(sessionDir, { recursive: true });
 
@@ -685,7 +700,7 @@ async function createForkBranchSessionFile(input: {
     parentSession: input.parentSession,
   };
 
-  const lines = [header, ...prunedBranchEntries].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
+  const lines = [header, ...snapshotEntries].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
   await writeFile(branchFile, lines, { flag: "wx" });
   return branchFile;
 }
@@ -750,7 +765,15 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
   // "Theme not initialized. Call initTheme() first." in child sessions.
   initTheme(undefined, false);
 
-  const currentDepth = depthContext.getStore() ?? 0;
+  let currentDepth = depthContext.getStore() ?? 0;
+  let inheritedForkCache: ForkCache | undefined;
+  let latestForkCache: ForkCache | undefined;
+  pi.on("before_provider_request", (event, ctx) => {
+    // Nested forks must capture the same prefix installed on their parent fork.
+    const payload = inheritedForkCache ? applyForkCache(event.payload, ctx.model, inheritedForkCache) : event.payload;
+    latestForkCache = captureForkCache(payload, ctx.model, ctx.getSystemPrompt(), pi.getActiveTools());
+    if (inheritedForkCache) return payload;
+  });
   let activeCatalog: AgentCatalog | undefined;
   const runs = new Map<string, SubAgentRun>();
   const shortSessionIndex = new Map<string, string>();
@@ -837,15 +860,19 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
 
   async function reopenRun(sessionID: string, sessionFile: string, projectPath: string, ctx: any): Promise<SubAgentRun> {
     const childSessionManager = SessionManager.open(sessionFile);
+    const metadata = getSubAgentMetadata(childSessionManager);
+    const forkCache: ForkCache | undefined = metadata?.forkCache;
+    const forkMode = metadata?.mode === "fork";
     const sessionProjectPath = typeof (childSessionManager as any).getCwd === "function"
       ? (childSessionManager as any).getCwd()
       : projectPath;
-    const nextDepth = currentDepth + 1;
+    const nextDepth = metadata?.depth ?? currentDepth + 1;
     const agentDir = getAgentDir();
     const loader = new DefaultResourceLoader({
       cwd: sessionProjectPath,
       agentDir,
-      appendSystemPromptOverride: (base: string[]) => [
+      ...(forkCache ? { systemPromptOverride: () => forkCache.systemPrompt } : {}),
+      appendSystemPromptOverride: (base: string[]) => forkMode ? [] : [
         ...base,
         buildSubAgentSystemPrompt({ depth: nextDepth, systemPrompt: null }),
       ],
@@ -864,12 +891,14 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
         thinkingLevel: pi.getThinkingLevel(),
         resourceLoader: loader,
         sessionManager: childSessionManager,
+        ...(forkCache ? { tools: forkCache.activeToolNames } : {}),
       }),
     );
     if (typeof (session as any).bindExtensions === "function") {
       await (session as any).bindExtensions({});
     }
 
+    if (forkCache) installForkCache(session, forkCache);
     const text = extractLastAssistantText(session);
     const run: SubAgentRun = {
       id: sessionID,
@@ -883,7 +912,8 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
       partial_content: text,
       error: null,
       session,
-      mode: "isolated",
+      mode: forkMode ? "fork" : "isolated",
+      forkContextSent: forkMode,
     };
     subscribeToPartial(run);
     runs.set(sessionID, run);
@@ -924,6 +954,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
     const agentDir = getAgentDir();
     const systemPrompt = agent ? await resolveAgentSystemPrompt(agent) : undefined;
     const agentBlock = buildSubAgentSystemPrompt({ agent, depth: nextDepth, systemPrompt });
+    const forkCache = forkMode && latestForkCache ? structuredClone(latestForkCache) : undefined;
     const shouldInheritParentSystemPrompt = !genericMode && !effectiveRequestedAgent;
     const parentSystemPrompt = shouldInheritParentSystemPrompt && typeof ctx.getSystemPrompt === "function"
       ? ctx.getSystemPrompt()
@@ -933,7 +964,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
       agentDir,
       extensionsOverride: filterAgentRuntimeExtension,
       ...(parentSystemPrompt ? { systemPromptOverride: () => parentSystemPrompt } : {}),
-      appendSystemPromptOverride: (base: string[]) => [...base, agentBlock],
+      appendSystemPromptOverride: (base: string[]) => forkMode ? [] : [...base, agentBlock],
     });
 
     await depthContext.run(nextDepth, async () => {
@@ -973,6 +1004,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
     childSessionManager.appendCustomEntry("sub-agent-metadata", {
       agent: effectiveRequestedAgent ?? null,
       mode: forkMode ? "fork" : "isolated",
+      ...(forkCache ? { forkCache } : {}),
       parentTask: args.prompt,
       parentSession,
       projectPath: sessionProjectPath,
@@ -993,6 +1025,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
       thinkingLevel: pi.getThinkingLevel(),
       resourceLoader: loader,
       sessionManager: childSessionManager,
+      ...(forkMode ? { tools: forkCache?.activeToolNames ?? pi.getActiveTools() } : {}),
     };
 
     const { session } = await depthContext.run(nextDepth, async () =>
@@ -1002,6 +1035,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
       await (session as any).bindExtensions({});
     }
 
+    if (forkCache) installForkCache(session, forkCache);
     const id = shortSessionIdFromSessionFile(session.sessionManager.getSessionFile()) ?? makeLegacyRunID();
     const run: SubAgentRun = {
       id,
@@ -1017,6 +1051,7 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
       session,
       mode: forkMode ? "fork" : "isolated",
       forkContextSent: false,
+      forkRuntimeBlock: forkMode ? agentBlock : undefined,
     };
     subscribeToPartial(run);
     runs.set(id, run);
@@ -1044,15 +1079,16 @@ export default async function subAgentExtension(pi: ExtensionAPI) {
   function buildPromptForRun(run: SubAgentRun, prompt: string, referenceBlock: string | undefined) {
     const includeForkContext = run.mode === "fork" && !run.forkContextSent;
     if (includeForkContext) run.forkContextSent = true;
+    const forkContext = [FORKED_SUBAGENT_CONTEXT, run.forkRuntimeBlock].filter(Boolean).join("\n\n");
 
     if (referenceBlock) {
       const delegatedPrompt = includeForkContext
-        ? `${FORKED_SUBAGENT_CONTEXT}\n\n<delegated_task>\n${prompt}\n</delegated_task>`
+        ? `${forkContext}\n\n<delegated_task>\n${prompt}\n</delegated_task>`
         : `<delegated_task>\n${prompt}\n</delegated_task>`;
       return `${referenceBlock}\n\n${delegatedPrompt}`;
     }
 
-    return includeForkContext ? `${FORKED_SUBAGENT_CONTEXT}\n\n${prompt}` : prompt;
+    return includeForkContext ? `${forkContext}\n\n${prompt}` : prompt;
   }
 
   async function runPrompt(run: SubAgentRun, prompt: string, referenceBlock: string | undefined) {
@@ -1251,6 +1287,12 @@ When continuing an existing session, relative reference_docs paths resolve again
   registerSubAgentTool();
 
   pi.on("session_start", async (_event, ctx) => {
+    // Extension loaders may evaluate fresh module instances for nested sessions,
+    // so AsyncLocalStorage alone cannot carry fork state across SDK reloads.
+    const metadata = getSubAgentMetadata(ctx.sessionManager);
+    inheritedForkCache = metadata?.mode === "fork" ? metadata.forkCache : undefined;
+    if (Number.isInteger(metadata?.depth) && metadata.depth >= 0) currentDepth = metadata.depth;
+    latestForkCache = undefined;
     registerSubAgentTool(await loadAgentCatalog(ctx.cwd, { includeMainAgentInAgents: false }));
   });
 
