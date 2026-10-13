@@ -1149,7 +1149,7 @@ Agent selection:
 - Use agent="fork" when inherited conversation context is materially needed for an independent task. Fork is a context-inheritance mode, not a specialized worker; if the needed context is short, put it in prompt instead.
 
 Prompt and context transfer:
-- New generic or named isolated sub-agents do not inherit the current conversation or prior tool results. Give them the context needed to perform the delegated task correctly; use reference_docs for necessary source material.
+- New generic or named isolated sub-agents do not inherit the current conversation or prior tool results. Include relevant parent-session goals, decisions, constraints, and findings needed to judge and complete the delegated task; use reference_docs for necessary source material.
 - Use agent="fork" for a new independent task that needs current-conversation context. If the needed context is short, include it in the prompt instead.
 - reference_docs and fork are independent: fork transfers conversation history; reference_docs transfers explicit document content. Use both when both are needed; do not attach documents that are not needed.
 - If substantial background will likely be reused across multiple sub-agent calls, consider writing it once to a temporary/reference document and passing that path via reference_docs. This amortizes one documentation cost across repeated delegations.

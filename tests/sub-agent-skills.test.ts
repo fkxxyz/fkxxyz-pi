@@ -645,6 +645,7 @@ export default {
 		expect(tool.description).not.toContain("shallow-merge");
 		expect(tool.description).not.toContain("no parent/named agent prompt injection");
 		expect(tool.description).toContain("Use agent=\"fork\" when inherited conversation context is materially needed");
+		expect(tool.description).toContain("Include relevant parent-session goals, decisions, constraints, and findings needed to judge and complete the delegated task");
 		expect(tool.description).toContain("Fork is a context-inheritance mode, not a specialized worker");
 		expect(tool.description).toContain("reference_docs and fork are independent: fork transfers conversation history");
 		expect(tool.description).toContain("Use existing_session_id only to continue the same child session");
