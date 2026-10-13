@@ -1,0 +1,14 @@
+#!/bin/bash
+case "${1:-}" in
+  slow)
+    printf 'partial output\n'
+    sleep 0.5
+    printf 'completed\n'
+    ;;
+  exit)
+    exit "$2"
+    ;;
+  *)
+    printf '<%s>\n' "$@"
+    ;;
+esac
