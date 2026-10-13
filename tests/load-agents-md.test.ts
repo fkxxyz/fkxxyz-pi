@@ -1,13 +1,18 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import * as os from "node:os";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-async function withTempWorkspace<T>(fn: (root: string) => Promise<T>): Promise<T> {
+async function withTempWorkspace<T>(fn: (root: string, home: string) => Promise<T>): Promise<T> {
 	const root = await mkdtemp(join(tmpdir(), "pi-agents-md-"));
+	const home = join(root, "home");
+	const homeSpy = spyOn(os, "homedir").mockReturnValue(home);
 	try {
-		return await fn(root);
+		await mkdir(join(home, ".agents"), { recursive: true });
+		return await fn(root, home);
 	} finally {
+		homeSpy.mockRestore();
 		await rm(root, { recursive: true, force: true });
 	}
 }
@@ -44,7 +49,7 @@ describe("load AGENTS.md system prompt extension", () => {
 		});
 	});
 
-	test("does not append project context when cwd has no AGENTS.md", async () => {
+	test("does not append project context when neither global nor cwd AGENTS.md exists", async () => {
 		await withTempWorkspace(async (root) => {
 			const nested = join(root, "packages", "app");
 			await mkdir(nested, { recursive: true });
@@ -68,6 +73,33 @@ describe("load AGENTS.md system prompt extension", () => {
 			expect(result).toBeUndefined();
 		});
 	});
+
+	for (const hasWorkspaceFile of [false, true]) {
+		test(hasWorkspaceFile ? "injects global AGENTS.md before workspace AGENTS.md" : "injects global AGENTS.md without a workspace file", async () => {
+			await withTempWorkspace(async (root, home) => {
+				const globalFile = join(home, ".agents", "AGENTS.md");
+				const workspaceFile = join(root, "AGENTS.md");
+				await writeFile(globalFile, "# Global Rules\n\nUse global guidance.");
+				if (hasWorkspaceFile) await writeFile(workspaceFile, "# Workspace Rules\n\nUse workspace guidance.");
+
+				const handlers: any[] = [];
+				const { default: loadAgentsMd } = await import("../extensions/system-prompt/load-agents-md.ts");
+				loadAgentsMd({
+					on(eventName: string, handler: any) {
+						if (eventName === "before_agent_start") handlers.push(handler);
+					},
+				} as never);
+
+				const result = await handlers[0]({
+					systemPrompt: "Base prompt",
+					systemPromptOptions: { cwd: root },
+				});
+				const globalInstructions = `<project_instructions path="${globalFile}">\n# Global Rules\n\nUse global guidance.\n</project_instructions>`;
+				const workspaceInstructions = `<project_instructions path="${workspaceFile}">\n# Workspace Rules\n\nUse workspace guidance.\n</project_instructions>`;
+				expect(result.systemPrompt).toBe(`Base prompt\n\n<project_context>\n\n${globalInstructions}${hasWorkspaceFile ? `\n\n${workspaceInstructions}` : ""}\n\n</project_context>`);
+			});
+		});
+	}
 
 	test("default preset loads AGENTS.md after the simplified system prompt", async () => {
 		const preset = JSON.parse(await readFile(resolve("extensions/entrypoints/default-preset.json"), "utf8"));
