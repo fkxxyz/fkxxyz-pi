@@ -83,6 +83,13 @@ describe("copied search wrappers", () => {
     expect(await run("find --unsafe first --unsafe 'two words'")).toEqual({ code: 0, stdout: "<first>\n<two words>\n", stderr: "" });
   });
 
+  test("grep and rg reading from a pipe are not time-limited; find and fd still are", async () => {
+    expect(await run("echo | grep slow")).toEqual({ code: 0, stdout: "partial output\ncompleted\n", stderr: "" });
+    expect(await run("echo | rg slow")).toEqual({ code: 0, stdout: "partial output\ncompleted\n", stderr: "" });
+    expect((await run("echo | find slow")).code).toBe(124);
+    expect((await run("grep slow </dev/null")).code).toBe(124);
+  });
+
   test("normal no-match/error exit codes survive wrapping", async () => {
     expect((await run("grep exit 1")).code).toBe(1);
     expect((await run("rg exit 2")).code).toBe(2);
