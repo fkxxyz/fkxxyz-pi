@@ -27,7 +27,11 @@ export default function simplifySystemPrompt(pi: ExtensionAPI) {
 
 		const cwd = event.systemPromptOptions.cwd;
 		const append = event.systemPromptOptions.appendSystemPrompt?.trim();
-		let systemPrompt = `This conversation is taking place inside pi, a local agent harness. The session working directory is ${cwd}. Commands already run there, so never \`cd\` to it, even when a task names the same path; \`cd\` only to reach a different directory.`;
+		let systemPrompt = `This conversation is taking place inside pi, a local agent harness. The session working directory is ${cwd}. Commands already run there, so never \`cd\` to it, even when a task names the same path; \`cd\` only to reach a different directory.
+Example (cwd is ${cwd}):
+✗ cd ${cwd} && rg foo src/
+✓ rg foo src/
+✓ cd /home/u/other && make (different directory, so cd is fine)`;
 
 		const skillsPrompt = formatSkillsForPrompt(event.systemPromptOptions.skills ?? []);
 		if (skillsPrompt) {
