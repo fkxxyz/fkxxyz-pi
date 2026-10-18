@@ -207,7 +207,7 @@ Useful workspaces include:
 
 - `extensions/code/code.ts` composes the main coding workflow extensions through focused subcategory entrypoints.
 - `extensions/interaction/interaction.ts` composes interaction style and progress-message extensions.
-- `extensions/code/agents/sub-agent.ts` adds delegated sub-agent tools.
+- `extensions/code/agents/sub-agent.ts` adds delegated sub-agent tools. Its pi-web live-session adapter (a private-ABI workaround) is documented in `extensions/code/agents/PI_WEB_LIVE_SESSION_ADAPTER_GUIDE.md`.
 - `extensions/code/research/exa-mcp.ts` bridges Exa MCP tools when `exaMcp.url` is configured.
 - `extensions/system-prompt/simplify-system-prompt.ts` simplifies pi's default prompt and blocks image inputs.
 - `extensions/tool-policy/disable-basic-tools.ts` removes and hard-blocks the built-in `bash`, `read`, `edit`, and `write` tools.

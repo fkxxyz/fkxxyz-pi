@@ -77,20 +77,55 @@ type PiWebLiveSessionRegistration = {
   unregister(): void;
 };
 
+/**
+ * Members pi-web reads from every value of `globalThis.__piSessions`. pi-web (lib/rpc-manager.ts and
+ * the app/api routes) treats each value as its own AgentSessionWrapper and calls these without
+ * guarding, so a missing one fails a whole route (a missing `isAwaitingInput` made every
+ * `/api/agent/running` poll answer 500). Add a member here whenever pi-web starts reading a new one;
+ * tests/sub-agent-skills.test.ts checks the adapter provides all of them.
+ */
 type PiWebLiveSessionWrapper = {
   readonly inner: AgentSession;
-  sessionId: string;
-  sessionFile: string;
+  readonly sessionId: string;
+  readonly sessionFile: string;
+  readonly cwd: string;
+  readonly isStreaming: boolean;
+  readonly streamingMessage: unknown;
   isAlive(): boolean;
   isRunning(): boolean;
+  isAwaitingInput(): boolean;
+  hasSuppressedCompletionNotifications(): boolean;
+  evictIfDiskAhead(): boolean;
   onEvent(listener: (event: AgentSessionEvent | Record<string, unknown>) => void): () => void;
   send(command: Record<string, unknown>): Promise<unknown>;
   destroy(): void;
+  shutdown(): Promise<void>;
 };
+
+// `satisfies Record<keyof ...>` fails to compile when a member is missing here or not in the type,
+// so the type above is the one source of the list.
+const PI_WEB_LIVE_WRAPPER_MEMBER_FLAGS = {
+  inner: true,
+  sessionId: true,
+  sessionFile: true,
+  cwd: true,
+  isStreaming: true,
+  streamingMessage: true,
+  isAlive: true,
+  isRunning: true,
+  isAwaitingInput: true,
+  hasSuppressedCompletionNotifications: true,
+  evictIfDiskAhead: true,
+  onEvent: true,
+  send: true,
+  destroy: true,
+  shutdown: true,
+} satisfies Record<keyof PiWebLiveSessionWrapper, true>;
+
+export const PI_WEB_LIVE_WRAPPER_MEMBERS = Object.keys(PI_WEB_LIVE_WRAPPER_MEMBER_FLAGS) as (keyof PiWebLiveSessionWrapper)[];
 
 type PiWebGlobalState = typeof globalThis & {
   __piSessions?: Map<string, PiWebLiveSessionWrapper>;
-  __piRunningListeners?: Set<(ids: string[]) => void>;
 };
 
 type CreateRunSuccess = {
@@ -153,29 +188,6 @@ function getSubAgentMetadata(sessionManager: any) {
   return [...entries].reverse().find((entry: any) => entry.type === "custom" && entry.customType === "sub-agent-metadata")?.data;
 }
 
-function notifyPiWebRunningChange() {
-  const state = globalThis as PiWebGlobalState;
-  const registry = state.__piSessions;
-  if (!(registry instanceof Map)) return;
-
-  const ids = new Set<string>();
-  for (const [sessionId, session] of registry) {
-    try {
-      if (typeof session?.isRunning === "function" && session.isRunning()) ids.add(session.sessionId || sessionId);
-    } catch {
-      // A broken foreign wrapper must not break sub-agent cleanup or pi-web routes.
-    }
-  }
-
-  for (const listener of state.__piRunningListeners ?? []) {
-    try {
-      listener([...ids]);
-    } catch {
-      // Match pi-web's listener isolation: one failed SSE client must not affect others.
-    }
-  }
-}
-
 function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistration | undefined {
   const state = globalThis as PiWebGlobalState;
   if (state.__piSessions !== undefined && !(state.__piSessions instanceof Map)) {
@@ -202,8 +214,31 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
     isAlive() {
       return alive;
     },
+    get cwd() {
+      return run.projectPath;
+    },
+    get isStreaming() {
+      return !!run.session.isStreaming;
+    },
+    get streamingMessage() {
+      return (run.session as any).agent?.state?.streamingMessage;
+    },
     isRunning() {
       return alive && (promptRunning || !!run.session.isStreaming || !!(run.session as any).isCompacting || !!(run.session as any).isBashRunning);
+    },
+    // The adapter bridges no extension dialogs, so a run is never parked on one.
+    isAwaitingInput() {
+      return false;
+    },
+    // Same as pi-web's own subagents: the parent hears about a child through the sub-agent tools, so
+    // the sidebar must not announce its completion too.
+    hasSuppressedCompletionNotifications() {
+      return true;
+    },
+    // pi-web drops an idle wrapper whose session file another process appended to. This extension's
+    // process is the child's only writer, so there is never anything to evict.
+    evictIfDiskAhead() {
+      return false;
     },
     onEvent(listener) {
       listeners.add(listener);
@@ -249,13 +284,17 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
     destroy() {
       registration.unregister();
     },
+    // pi-web calls this on session delete and on process shutdown. The child AgentSession belongs to
+    // this extension, which aborts and disposes it on its own session_shutdown; only unregister here.
+    async shutdown() {
+      registration.unregister();
+    },
   };
 
   const registration: PiWebLiveSessionRegistration = {
     setPromptRunning(running: boolean) {
       if (!alive) return;
       promptRunning = running;
-      notifyPiWebRunningChange();
     },
     unregister() {
       if (!alive) return;
@@ -264,7 +303,6 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
       listeners.clear();
       const registry = state.__piSessions;
       if (registry?.get(sessionId) === wrapper) registry.delete(sessionId);
-      notifyPiWebRunningChange();
     },
   };
 
@@ -276,7 +314,6 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
         // Preserve pi-web behavior: client listener failures are isolated.
       }
     }
-    notifyPiWebRunningChange();
   });
 
   if (!state.__piSessions) state.__piSessions = new Map();
@@ -288,7 +325,6 @@ function registerPiWebLiveSession(run: SubAgentRun): PiWebLiveSessionRegistratio
   }
 
   state.__piSessions.set(sessionId, wrapper);
-  notifyPiWebRunningChange();
   return registration;
 }
 

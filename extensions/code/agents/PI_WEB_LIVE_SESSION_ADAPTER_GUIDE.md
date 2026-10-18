@@ -12,11 +12,7 @@ This guide documents the compatibility workaround used by `extensions/code/agent
 
 ## Verified Pi Web Version
 
-The adapter shape was checked against:
-
-```text
-agegr/pi-web@0d1d0d1a36dd8a4ead77648ad2fc18e2b1291e55
-```
+What has been verified, against `agegr/pi-web@c24569e`: Pi Web's real registry readers and routes run against an adapter-shaped test object (`lib/sub-agent-live-compat.test.mjs` in the Pi Web clone), and this repository's tests check that the real adapter provides every member of that shape. Not verified: the real adapter running inside a live Pi Web. The manual checklist below has not been run for the current contract, so treat live viewing as unconfirmed until it is.
 
 The Pi Web clone used for compatibility checks lives at:
 
@@ -24,11 +20,11 @@ The Pi Web clone used for compatibility checks lives at:
 /run/media/fkxxyz/wsl/home/fkxxyz/src/agegr/pi-web
 ```
 
-Run the compatibility test after every Pi Web update:
+Run the compatibility test after every Pi Web update (there is no npm script for it):
 
 ```bash
 cd /run/media/fkxxyz/wsl/home/fkxxyz/src/agegr/pi-web
-npm run test:sub-agent-live-compat
+node --experimental-strip-types --test lib/sub-agent-live-compat.test.mjs
 ```
 
 If this test fails, treat the adapter as unsafe until the failed contract is inspected and the adapter is updated.
@@ -60,28 +56,22 @@ The adapter assumes this private Pi Web shape:
 
 ```ts
 globalThis.__piSessions: Map<string, LiveWrapper>
-globalThis.__piRunningListeners?: Set<(ids: string[]) => void>
 ```
 
-Each registry value must behave like Pi Web's `AgentSessionWrapper` for the routes the adapter needs:
+Every registry value is read as Pi Web's own `AgentSessionWrapper`, and Pi Web calls these members on it without checking they exist:
 
-```ts
-type LiveWrapper = {
-  sessionId: string;
-  sessionFile: string;
-  isAlive(): boolean;
-  isRunning(): boolean;
-  onEvent(listener: (event: unknown) => void): () => void;
-  send(command: Record<string, unknown>): Promise<unknown>;
-  destroy(): void;
-};
-```
+- registry-wide readers (`GET /api/agent/running`, `/api/sessions`, per-cwd worktree checks, shutdown): `isAlive()`, `isRunning()`, `isAwaitingInput()`, `hasSuppressedCompletionNotifications()`, `inner.sessionManager`, `sessionId`, `sessionFile`, `cwd`, `shutdown()`;
+- per-session routes: `send()`, `onEvent()`, `isStreaming`, `streamingMessage`, and `evictIfDiskAhead()` (called by `GET /api/sessions/[id]?force=1`, which a session mount or page refresh sends).
+
+A missing member is not a degraded feature: it makes the whole route answer 500 (a missing `isAwaitingInput` did that to every `/api/agent/running` poll, a missing `evictIfDiskAhead` does it when a running child is opened). The list lives once, in the `PiWebLiveSessionWrapper` type in `sub-agent.ts`; `PI_WEB_LIVE_WRAPPER_MEMBERS` is derived from it and compilation fails when the two differ. The repository test checks the adapter provides each member. When Pi Web reads a new member, add it to the type first.
 
 Important route dependencies:
 
 - `GET /api/agent/[id]` calls `getRpcSession(id)`, checks `isAlive()`, then calls `send({ type: "get_state" })`.
 - `GET /api/agent/[id]/events` calls `getRpcSession(id)`, checks `isAlive()`, then forwards events from `onEvent(...)` as SSE.
-- running-session updates are derived from registry entries where `isRunning()` returns true.
+- Running state is polled from `GET /api/agent/running`, which reads `isRunning()`. The adapter used to broadcast to `globalThis.__piRunningListeners`; Pi Web removed that SSE (`/api/agent/running/events`), so the broadcast is gone.
+
+Known gap: Pi Web's own `onEvent()` replays the latest start/update of each running tool call to a client that connects mid-run; the adapter's does not (it also holds no extension dialogs). Streaming text is covered through `streamingMessage`, so a late client sees a running tool only from its next event. This is inferred from Pi Web's replay code, not observed in a browser, and is left unfixed to keep the layer narrow.
 
 ## Implementation Notes
 
@@ -92,7 +82,7 @@ The adapter is implemented inside `extensions/code/agents/sub-agent.ts` as a sma
 - `send({ type: "get_state" })` returns the live state fields Pi Web expects.
 - `send({ type: "abort" })` forwards to `run.session.abort()`.
 - Unsupported commands throw an explicit adapter error instead of silently pretending to support full Pi Web control.
-- `notifyPiWebRunningChange()` recomputes running ids from `globalThis.__piSessions` and notifies `globalThis.__piRunningListeners` when available.
+- `isAwaitingInput()` is `false` and `hasSuppressedCompletionNotifications()` is `true`, matching how Pi Web's own subagents are treated; `shutdown()` only unregisters, because this extension owns the child `AgentSession` and disposes it on its own `session_shutdown`.
 - `runPrompt(...)` registers at the start of a child prompt and unregisters in `finally`.
 - `session_shutdown` unregisters any remaining child live wrapper before disposing child sessions.
 
@@ -132,16 +122,16 @@ cd /home/fkxxyz/pi
 bun test tests/*.test.ts
 ```
 
-Pi Web private-contract test:
+Pi Web private-contract test (it runs Pi Web's real registry readers and `/api/agent/running` against an adapter-shaped object, so a member Pi Web starts calling that the adapter lacks fails by name):
 
 ```bash
 cd /run/media/fkxxyz/wsl/home/fkxxyz/src/agegr/pi-web
-npm run test:sub-agent-live-compat
+node --experimental-strip-types --test lib/sub-agent-live-compat.test.mjs
 ```
 
 Use both test sets when updating Pi Web or changing this adapter:
 
-1. Run Pi Web's `test:sub-agent-live-compat` first to check whether the private registry ABI still matches.
+1. Run Pi Web's `lib/sub-agent-live-compat.test.mjs` first to check whether the private registry ABI still matches.
 2. Run the sub-agent extension tests to verify this repository's wrapper behavior.
 3. If either fails, inspect the failure message before editing; do not guess at registry changes.
 
@@ -160,16 +150,23 @@ After tests pass, a useful manual check is:
 
 ## When Pi Web Changes
 
-If `npm run test:sub-agent-live-compat` fails after updating Pi Web:
+If `lib/sub-agent-live-compat.test.mjs` fails after updating Pi Web:
 
-1. Read the failed assertion message. It names the private contract that changed.
+1. Read the failure: it names the member or route that broke.
 2. Inspect Pi Web's `lib/rpc-manager.ts` and `app/api/agent/[id]` routes.
-3. Identify the new live-session registry, wrapper methods, running-state broadcaster, or SSE path.
-4. Update `registerPiWebLiveSession(...)` to match only the minimum required route contract.
-5. Update `lib/sub-agent-live-compat.test.mjs` in the Pi Web clone so future updates catch the new contract.
+3. Identify the new member, registry, or route read.
+4. Update `registerPiWebLiveSession(...)` and `PI_WEB_LIVE_WRAPPER_MEMBERS` to match only the minimum required contract.
+5. Mirror the new member in the adapter-shaped fixture of `lib/sub-agent-live-compat.test.mjs` in the Pi Web clone.
 6. Re-run both Pi Web and repository tests.
 
 Avoid broad rewrites. The safest adapter is a small removable layer around the private Pi Web boundary.
+
+## Alternatives Considered
+
+- Answer any unknown member with a default (a `Proxy`): would have hidden the 500, but also makes `typeof wrapper.method === "function"` checks lie and silently swallows the next drift, against the fail-closed policy above.
+- Subclass Pi Web's `AgentSessionWrapper`: a private class inside Pi Web's Next bundle, not importable from an extension.
+- Pi Web's session-liveness registry (`Symbol.for("@agegr/pi-web/session-liveness/v1")`): a supported hook, but it only keeps a session from idle eviction; it provides no listing, events or running state.
+- Pi Web's built-in subagents (`Agent` tool): a separate feature that registers its own wrappers; it does not expose sessions this extension creates.
 
 ## Long-Term Replacement
 

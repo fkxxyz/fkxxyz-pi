@@ -26,7 +26,8 @@ let nextPromptBlocker: Promise<void> | undefined;
 let resolveNextPromptBlocker: (() => void) | undefined;
 
 function makeChildSessionManager(kind: string, sessionFile?: string) {
-	const header = { type: "session", version: 3, id: "019f5262-95f7-7785-bccc-150b1c6295c0", timestamp: "2026-07-12T00:00:00.000Z", cwd: tmpdir() };
+	// The child's id follows its session file name, as pi's does; the fixed default only stands in when a test names no file.
+	const header = { type: "session", version: 3, id: sessionFile?.match(/_([0-9a-f-]{36})\.jsonl$/)?.[1] ?? "019f5262-95f7-7785-bccc-150b1c6295c0", timestamp: "2026-07-12T00:00:00.000Z", cwd: tmpdir() };
 	const fileEntries: any[] = [header];
 	let leafId: string | null = null;
 	function appendEntry(entry: any) {
@@ -185,7 +186,6 @@ async function loadSubAgentExtension(activeTools: string[] = []) {
 	nextPromptBlocker = undefined;
 	resolveNextPromptBlocker = undefined;
 	delete (globalThis as any).__piSessions;
-	delete (globalThis as any).__piRunningListeners;
 	const { default: subAgentExtension } = await import("../extensions/code/agents/sub-agent.ts");
 	await subAgentExtension({
 		on(eventName: string, handler: any) {
@@ -873,8 +873,7 @@ export default {
 			resolveNextPromptBlocker = resolve;
 		});
 
-		const runningSnapshots: string[][] = [];
-		(globalThis as any).__piRunningListeners = new Set([(ids: string[]) => runningSnapshots.push(ids)]);
+		const { PI_WEB_LIVE_WRAPPER_MEMBERS } = await import("../extensions/code/agents/sub-agent.ts");
 
 		try {
 			const result = await tool.execute(
@@ -899,7 +898,13 @@ export default {
 			expect(wrapper.sessionFile).toBe(sessionFile);
 			expect(wrapper.isAlive()).toBe(true);
 			expect(wrapper.isRunning()).toBe(true);
-			expect(runningSnapshots.some((ids) => ids.includes("019f5262-95f7-7785-bccc-150b1c6295c0"))).toBe(true);
+			// pi-web calls each of these on every registry value without a guard; a missing one is a 500.
+			for (const member of PI_WEB_LIVE_WRAPPER_MEMBERS) expect(member in wrapper).toBe(true);
+			expect(wrapper.cwd).toBeTruthy();
+			expect(wrapper.isAwaitingInput()).toBe(false);
+			expect(wrapper.hasSuppressedCompletionNotifications()).toBe(true);
+			expect(wrapper.evictIfDiskAhead()).toBe(false);
+			expect(wrapper.isStreaming).toBe(true);
 
 			const events: any[] = [];
 			const unsubscribe = wrapper.onEvent((event: any) => events.push(event));
@@ -921,7 +926,39 @@ export default {
 			await new Promise((resolve) => setTimeout(resolve, 0));
 
 			expect(registry.has("019f5262-95f7-7785-bccc-150b1c6295c0")).toBe(false);
-			expect(runningSnapshots.at(-1)).not.toContain("019f5262-95f7-7785-bccc-150b1c6295c0");
+		} finally {
+			resolveNextPromptBlocker?.();
+			await rm(projectDir, { recursive: true, force: true });
+		}
+	});
+
+	test("unregisters a running child session when pi-web shuts the wrapper down", async () => {
+		const tool = await loadSubAgentExtension();
+		const projectDir = join(tmpdir(), `pi-sub-agent-pi-web-shutdown-${Date.now()}`);
+		const childId = "019f5262-95f7-7785-bccc-150b1c6295c0";
+		nextChildSessionFile = join(projectDir, ".pi-agent", "sessions", `2026-07-12T00-00-00-000Z_${childId}.jsonl`);
+		nextPromptBlocker = new Promise<void>((resolve) => {
+			resolveNextPromptBlocker = resolve;
+		});
+
+		try {
+			await tool.execute(
+				"call-pi-web-live-shutdown",
+				{ prompt: "start", project_path: projectDir, run_in_background: true },
+				undefined,
+				undefined,
+				{ cwd: projectDir, sessionManager: { getSessionFile: () => undefined } },
+			);
+			const registry = (globalThis as any).__piSessions;
+			const wrapper = registry.get(childId);
+			expect(wrapper).toBeTruthy();
+
+			await wrapper.shutdown();
+
+			expect(registry.has(childId)).toBe(false);
+			expect(wrapper.isAlive()).toBe(false);
+			// Idempotent: pi-web may shut a wrapper down again on process exit.
+			await expect(wrapper.shutdown()).resolves.toBeUndefined();
 		} finally {
 			resolveNextPromptBlocker?.();
 			await rm(projectDir, { recursive: true, force: true });

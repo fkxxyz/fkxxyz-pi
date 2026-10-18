@@ -1,5 +1,7 @@
 # Pi Web Sub-Agent Live Session Gap
 
+> Status: the short-term workaround described below is implemented; `PI_WEB_LIVE_SESSION_ADAPTER_GUIDE.md` holds the current contract. This file is the original problem statement. Its endpoint names and minimal interface are historical: the interface the adapter must provide is larger now, and `/api/agent/running/events` no longer exists.
+
 ## Summary
 
 Sub-agent sessions can be materialized early enough for pi-web to discover them in the session list, but pi-web does not currently treat those sessions as live running agents. When a user opens a running sub-agent session from the UI, pi-web loads a static session-file snapshot instead of subscribing to the child `AgentSession` event stream. As a result, the UI shows the parent-written prompt and metadata, then stays stale until the child assistant message is fully persisted and the user manually reloads or switches sessions.
