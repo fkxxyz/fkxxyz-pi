@@ -1,0 +1,10 @@
+{
+  "name": "pi-terminal-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Interactive terminal tools for pi and the PTY runtime dependency they need.",
+  "dependencies": {
+    "@lydell/node-pty": "1.2.0-beta.15"
+  }
+}

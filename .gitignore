@@ -24,5 +24,8 @@ node_modules/
 *.sqlite
 *.db
 
+# compiled sample for the terminal test workspace
+/workspaces/terminal-test/hello
+
 # generated calibration data
 /tests/generated/

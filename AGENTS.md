@@ -108,6 +108,27 @@ Use the cwd from the relevant runtime surface instead:
 
 `process.cwd()` is acceptable only for process-level behavior that is intentionally independent of the active pi workspace, or as a last-resort fallback when a pi API genuinely does not provide a session cwd and the behavior remains correct in pi-web. If a registered tool description, prompt, or catalog depends on workspace-local files, build or refresh it from the session cwd rather than from extension module load time. Add a regression test where `process.cwd()` differs from the session cwd when fixing this class of bug.
 
+#### Extensions With Their Own Dependencies
+
+An extension that needs npm packages, such as `code/research/` and `code/terminal/`, keeps a `package.json` and lockfile beside it. `node_modules/` is ignored and installed by hand with `npm install` in that directory; pi resolves imports from the extension file's own directory, so no repository-level package is needed. Such an extension must still load without its dependencies: import native or optional packages lazily, and when one is missing disable the extension with one visible warning instead of failing the session.
+
+#### Command-Running Tools And Tool Policy
+
+Tool policies block tools by name, so a tool that can run commands or change files is another route around a policy that disables `bash`. When adding such a tool, add its names to `extensions/tool-policy/disable-basic-tools.ts`. Share the names through a dependency-free module, as `code/terminal/tool-names.ts` does, so the policy never imports a tool's runtime, and keep a test that compares the registered names with that list.
+
+#### Interactive Terminal Tools
+
+`extensions/code/terminal/` provides `terminal_start`, `terminal_send`, `terminal_close`, and `terminal_list`. Several of its constraints cannot be seen from the code, so they are recorded here:
+
+- **Layers.** `core/` is pure terminal logic with no pi or native imports; `backend/node-pty.ts` is the only importer of the PTY addon; `terminal.ts`, `tools.ts`, and `present.ts` adapt it to pi. The PTY stays behind the `PtyBackend` type in `core/session.ts` so another backend can replace the addon without touching the rest. Keep `core/` and `backend/` free of TypeScript syntax that Node's type stripping rejects (parameter properties, enums), because the real-PTY smoke test runs them under plain Node.
+- **Node only.** The addon loads under Bun but the child is hung up immediately and its output is lost, and Bun even installs a missing package on the fly. Support is therefore decided by an explicit runtime check, not by whether the import succeeds.
+- **The model sees `content` only.** A tool result's `details` is for the UI and programmatic callers, so the terminal id and status are written into the result text as a trailer line.
+- **Lifetime.** Terminals belong to one session and end with it: `session_shutdown` for every reason, idle expiry after 30 minutes, and a process-exit hook as a last resort. pi-web gives `session_shutdown` five seconds, so shutdown must stay bounded.
+- **No secret redaction.** Typed input is part of the session record because the model's own message already contains it, so redacting a copy would only look safe. Tell callers to prefer SSH keys.
+- **Default-preset timing.** The default preset is loaded from inside the `session_start` dispatch, and a handler registered during a dispatch does not take part in it. An extension in the default preset that must report something at startup also listens on `before_agent_start`.
+- **Sequential execution.** Tool calls in one assistant turn run in parallel unless a tool declares otherwise; the terminal tools declare `sequential` because their order is part of their meaning.
+- **Empty optional strings.** Models fill optional string parameters with `""`. An empty `prompt` means none was given; treating it as an expression would match any output.
+
 ### Sub-agents
 
 Named sub-agents are registered through TypeScript index files, not by automatically scanning Markdown files:
@@ -222,6 +243,8 @@ For model, provider, default-model, enabled-model, auth, or session requests, in
 Store automated tests under `~/pi/tests/`. Shared or file-based test inputs belong under `~/pi/tests/fixtures/`, grouped by the feature, package, or external layout they emulate. Fixtures are deterministic test source assets and should be committed so a clean checkout can reproduce the test suite without depending on locally installed packages or runtime state.
 
 Do not create competing fixture roots such as repository-level `fixtures/`, `test-fixtures/`, or extension-local fixture directories unless a test tool requires colocated files. Prefer `tests/fixtures/<feature-or-package-name>/` so future tests remain easy to discover and reuse.
+
+Tests run with `bun test tests/*.test.ts`. Code that only works under Node, such as the PTY addon, is exercised from a Node child process that a Bun test starts and asserts on (`tests/terminal-pty.test.ts`); that test skips itself when the dependency is not installed. Tests that import an extension needing a host-provided package such as `typebox` mock it for the test file, since the repository has no root `node_modules/`.
 
 Keep generated runtime output separate from fixtures. Files produced during extension or test execution belong in a clearly named `generated/`, cache, or temporary directory near the owning component and should be ignored when reproducible. Commit generated content only when its exact bytes are an intentional golden test input; place that content under `tests/fixtures/` and name it as a golden fixture.
 

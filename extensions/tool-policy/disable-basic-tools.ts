@@ -1,29 +1,32 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { TERMINAL_TOOL_NAMES } from "../code/terminal/tool-names.ts";
 
-const BASIC_BUILTIN_TOOLS = new Set(["bash", "read", "edit", "write"]);
+// Every tool that lets the agent run commands or touch files directly. The terminal tools are a second way
+// to run commands, so a workspace that disables `bash` must not gain a shell through `terminal_start`.
+const DISABLED_TOOLS = new Set<string>(["bash", "read", "edit", "write", ...TERMINAL_TOOL_NAMES]);
 
-function withoutBasicBuiltinTools(toolNames: string[]): string[] {
-  return toolNames.filter((name) => !BASIC_BUILTIN_TOOLS.has(name));
+function withoutDisabledTools(toolNames: string[]): string[] {
+  return toolNames.filter((name) => !DISABLED_TOOLS.has(name));
 }
 
 export default function disableBasicTools(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     const before = pi.getActiveTools();
-    const after = withoutBasicBuiltinTools(before);
+    const after = withoutDisabledTools(before);
 
     pi.setActiveTools(after);
 
-    const disabled = before.filter((name) => BASIC_BUILTIN_TOOLS.has(name));
+    const disabled = before.filter((name) => DISABLED_TOOLS.has(name));
     if (disabled.length > 0 && ctx.hasUI) {
       ctx.ui.notify(
-        `Disabled basic built-in tools: ${disabled.join(", ")}`,
+        `Disabled basic and terminal tools: ${disabled.join(", ")}`,
         "warning",
       );
     }
   });
 
   pi.on("tool_call", async (event) => {
-    if (!BASIC_BUILTIN_TOOLS.has(event.toolName)) return;
+    if (!DISABLED_TOOLS.has(event.toolName)) return;
 
     return {
       block: true,

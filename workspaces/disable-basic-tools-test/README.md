@@ -6,12 +6,14 @@ This workspace is configured to load only this personal pi extension:
 ~/pi/extensions/tool-policy/disable-basic-tools.ts
 ```
 
-The extension disables these four basic built-in tools:
+The extension disables these basic built-in tools:
 
 - `bash`
 - `read`
 - `edit`
 - `write`
+
+It also disables the interactive terminal tools (`terminal_start`, `terminal_send`, `terminal_close`, `terminal_list`), because they are another way to run commands.
 
 ## Test
 

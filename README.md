@@ -200,6 +200,7 @@ Useful workspaces include:
 
 - `~/pi/` for maintaining this repository and all personal pi workspaces.
 - `workspaces/disable-basic-tools-test/` for testing the tool-blocking policy extension.
+- `workspaces/terminal-test/` for manually trying the interactive terminal tools.
 - `workspaces/caveman-test/` for testing interaction style extensions.
 - `workspaces/chat/` for a minimal chat workspace with tools disabled.
 
@@ -209,9 +210,21 @@ Useful workspaces include:
 - `extensions/interaction/interaction.ts` composes interaction style and progress-message extensions.
 - `extensions/code/agents/sub-agent.ts` adds delegated sub-agent tools. Its pi-web live-session adapter (a private-ABI workaround) is documented in `extensions/code/agents/PI_WEB_LIVE_SESSION_ADAPTER_GUIDE.md`.
 - `extensions/code/research/exa-mcp.ts` bridges Exa MCP tools when `exaMcp.url` is configured.
+- `extensions/code/terminal/terminal.ts` adds `terminal_start`, `terminal_send`, `terminal_close`, and `terminal_list` for programs that need input over several calls (debuggers, ssh logins, REPLs, installers). It is part of the default preset and needs the dependency install described in [Extension Dependencies](#extension-dependencies).
 - `extensions/system-prompt/simplify-system-prompt.ts` simplifies pi's default prompt and blocks image inputs.
-- `extensions/tool-policy/disable-basic-tools.ts` removes and hard-blocks the built-in `bash`, `read`, `edit`, and `write` tools.
+- `extensions/tool-policy/disable-basic-tools.ts` removes and hard-blocks the built-in `bash`, `read`, `edit`, and `write` tools and the four terminal tools.
 - `extensions/tool-policy/limit-search.ts` prepends bundled search wrappers to PATH before agent bash calls. The shared coding tools entrypoint enables a 200ms search budget for `rg`, `find`, `fd`, and `grep`; `--unsafe` permits intentionally slower searches. See [search limits](extensions/tool-policy/search-bin/README.md) and the isolated `workspaces/search-limit-test/` workspace.
+
+## Extension Dependencies
+
+Extensions that need npm packages keep their own `package.json` beside them. Install them once per checkout:
+
+```bash
+(cd extensions/code/research && npm install)
+(cd extensions/code/terminal && npm install)
+```
+
+Do not install with `--omit=optional`: the terminal extension's PTY addon (`@lydell/node-pty`) ships its binary as an optional per-platform package. Without it, or when pi runs under Bun or on Windows, the terminal tools are not registered and pi shows one warning explaining why.
 
 ## Git Hygiene
 
