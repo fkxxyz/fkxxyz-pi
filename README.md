@@ -214,6 +214,7 @@ Useful workspaces include:
 - `extensions/system-prompt/simplify-system-prompt.ts` simplifies pi's default prompt and blocks image inputs.
 - `extensions/tool-policy/disable-basic-tools.ts` removes and hard-blocks the built-in `bash`, `read`, `edit`, and `write` tools and the four terminal tools.
 - `extensions/tool-policy/limit-search.ts` prepends bundled search wrappers to PATH before agent bash calls. The shared coding tools entrypoint enables a 200ms search budget for `rg`, `find`, `fd`, and `grep`; `--unsafe` permits intentionally slower searches. See [search limits](extensions/tool-policy/search-bin/README.md) and the isolated `workspaces/search-limit-test/` workspace.
+- `extensions/tool-policy/reject-redundant-cd.ts` blocks an agent bash call that starts with `cd` into the session cwd or below it, with the reason `cwd is already <path>; retry with a relative path`, because the session shell already runs there. It is loaded before `limit-search.ts` so it reads the command as the model wrote it.
 
 ## Extension Dependencies
 
