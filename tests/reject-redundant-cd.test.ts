@@ -49,10 +49,12 @@ describe("redundant cd into the session cwd", () => {
     expect(redundantCdTarget(`cd ${cwd}/sub/.. && ls`, cwd)).not.toBeNull();
   });
 
-  test("reports one actionable line naming the cwd", () => {
+  test("reports one actionable line that says nothing ran", () => {
     expect(toolCall("bash", { command: `cd ${cwd} && ls` })).toEqual({
       block: true,
-      reason: `Error: cwd is already ${cwd}; retry with a relative path.`,
+      reason:
+        "Error: not executed — nothing ran. Never cd into the session cwd or any directory below it; " +
+        "commands already start there, so use relative paths.",
     });
   });
 

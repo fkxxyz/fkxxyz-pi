@@ -60,6 +60,11 @@ export default function rejectRedundantCd(pi: ExtensionAPI) {
     if (event.toolName !== "bash" || typeof event.input.command !== "string") return;
     if (redundantCdTarget(event.input.command, ctx.cwd) === null) return;
 
-    return { block: true, reason: `Error: cwd is already ${ctx.cwd}; retry with a relative path.` };
+    return {
+      block: true,
+      reason:
+        "Error: not executed — nothing ran. Never cd into the session cwd or any directory below it; " +
+        "commands already start there, so use relative paths.",
+    };
   });
 }
