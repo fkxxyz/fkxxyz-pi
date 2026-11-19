@@ -4,6 +4,7 @@
     "../system-prompt/load-agents-md.ts",
     "../interaction/interaction.ts",
     "../code/code.ts",
+    "../tool-policy/noninteractive-git-editor.ts",
     "../tool-output/tool-output-limiter.ts",
     "../session/auto-session-name.ts",
     "../agent-development/prompt-skills.ts",
