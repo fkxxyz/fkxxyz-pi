@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { Type } from "typebox";
 
@@ -36,23 +36,42 @@ It is important to remember:
 
 - You must include a header with your intended action (Add/Delete/Update)
 - You must prefix new lines with \`+\` even when creating a file
-- Patch paths may be relative to the current workspace or absolute. Relative paths are resolved against the current workspace and may include \`..\`.`;
+- Patch paths may be relative to the current workspace or absolute. Relative paths are resolved against the current workspace and may include \`..\`.
+- Pass \`dryRun\` to validate a patch and preview its diff without writing any file.`;
+
+const BEGIN_MARKER = "*** Begin Patch";
+const END_MARKER = "*** End Patch";
+const ADD_PREFIX = "*** Add File:";
+const DELETE_PREFIX = "*** Delete File:";
+const UPDATE_PREFIX = "*** Update File:";
+const MOVE_PREFIX = "*** Move to:";
 
 const Parameters = Type.Object({
 	patchText: Type.String({ description: "The full patch text that describes all changes to be made" }),
+	dryRun: Type.Optional(
+		Type.Boolean({ description: "Validate the patch and return its diff without writing any file." }),
+	),
 });
+
+type PatchLine = { kind: "context" | "delete" | "add"; text: string };
+
+type UpdateFileChunk = {
+	changeContext?: string;
+	lines: PatchLine[];
+	isEndOfFile?: boolean;
+};
 
 type Hunk =
 	| { type: "add"; path: string; contents: string }
 	| { type: "delete"; path: string }
-	| { type: "update"; path: string; move_path?: string; chunks: UpdateFileChunk[] };
+	| { type: "update"; path: string; movePath?: string; chunks: UpdateFileChunk[] };
 
-type UpdateFileChunk = {
-	old_lines: string[];
-	new_lines: string[];
-	change_context?: string;
-	is_end_of_file?: boolean;
-};
+/** One physical line of a file: its text without the terminator, and the terminator it actually had. */
+type Line = { text: string; eol: string };
+
+type TextFile = { text: string; bom: boolean };
+
+type Replacement = { start: number; oldLength: number; lines: Line[] };
 
 type FileChange = {
 	filePath: string;
@@ -66,123 +85,10 @@ type FileChange = {
 	bom: boolean;
 };
 
-type TextFile = { text: string; bom: boolean; newline: "\n" | "\r\n" };
-
-type PlannedState = {
-	filePath: string;
-	text: string;
-	bom: boolean;
-	newline: "\n" | "\r\n";
-	exists: boolean;
-};
+type PlannedState = { filePath: string; text: string; bom: boolean; exists: boolean };
 
 function isFileSectionHeader(line: string): boolean {
-	return line.startsWith("*** Add File:") || line.startsWith("*** Delete File:") || line.startsWith("*** Update File:");
-}
-
-function parsePatchHeader(
-	lines: string[],
-	startIdx: number,
-): { filePath: string; movePath?: string; nextIdx: number } | null {
-	const line = lines[startIdx];
-
-	if (line.startsWith("*** Add File:")) {
-		const filePath = line.slice("*** Add File:".length).trim();
-		return filePath ? { filePath, nextIdx: startIdx + 1 } : null;
-	}
-
-	if (line.startsWith("*** Delete File:")) {
-		const filePath = line.slice("*** Delete File:".length).trim();
-		return filePath ? { filePath, nextIdx: startIdx + 1 } : null;
-	}
-
-	if (line.startsWith("*** Update File:")) {
-		const filePath = line.slice("*** Update File:".length).trim();
-		let movePath: string | undefined;
-		let nextIdx = startIdx + 1;
-
-		if (nextIdx < lines.length && lines[nextIdx].startsWith("*** Move to:")) {
-			movePath = lines[nextIdx].slice("*** Move to:".length).trim();
-			nextIdx++;
-		}
-
-		return filePath ? { filePath, movePath, nextIdx } : null;
-	}
-
-	return null;
-}
-
-function parseUpdateFileChunks(lines: string[], startIdx: number): { chunks: UpdateFileChunk[]; nextIdx: number } {
-	const chunks: UpdateFileChunk[] = [];
-	let i = startIdx;
-
-	while (i < lines.length && !isFileSectionHeader(lines[i]) && lines[i].trim() !== "*** End Patch") {
-		if (lines[i].startsWith("@@")) {
-			const contextLine = lines[i].substring(2).trim();
-			i++;
-
-			const oldLines: string[] = [];
-			const newLines: string[] = [];
-			let isEndOfFile = false;
-
-			while (i < lines.length && !lines[i].startsWith("@@") && !isFileSectionHeader(lines[i]) && lines[i].trim() !== "*** End Patch") {
-				const changeLine = lines[i];
-
-				if (changeLine === "*** End of File") {
-					isEndOfFile = true;
-					i++;
-					break;
-				}
-
-				if (changeLine.startsWith(" ")) {
-					const content = changeLine.substring(1);
-					oldLines.push(content);
-					newLines.push(content);
-				} else if (changeLine.startsWith("-")) {
-					oldLines.push(changeLine.substring(1));
-				} else if (changeLine.startsWith("+")) {
-					newLines.push(changeLine.substring(1));
-				} else {
-					throw new Error(`Invalid update line: ${changeLine}`);
-				}
-
-				i++;
-			}
-
-			chunks.push({
-				old_lines: oldLines,
-				new_lines: newLines,
-				change_context: contextLine || undefined,
-				is_end_of_file: isEndOfFile || undefined,
-			});
-		} else if (lines[i].trim() === "") {
-			i++;
-		} else {
-			throw new Error(`Invalid update section line: ${lines[i]}`);
-		}
-	}
-
-	return { chunks, nextIdx: i };
-}
-
-function parseAddFileContent(lines: string[], startIdx: number): { content: string; nextIdx: number } {
-	let content = "";
-	let i = startIdx;
-
-	while (i < lines.length && !isFileSectionHeader(lines[i]) && lines[i].trim() !== "*** End Patch") {
-		if (lines[i].startsWith("+")) {
-			content += lines[i].substring(1) + "\n";
-		} else {
-			throw new Error(`Invalid add file line: ${lines[i]}`);
-		}
-		i++;
-	}
-
-	if (content.endsWith("\n")) {
-		content = content.slice(0, -1);
-	}
-
-	return { content, nextIdx: i };
+	return line.startsWith(ADD_PREFIX) || line.startsWith(DELETE_PREFIX) || line.startsWith(UPDATE_PREFIX);
 }
 
 function stripHeredoc(input: string): string {
@@ -191,43 +97,144 @@ function stripHeredoc(input: string): string {
 	return input;
 }
 
+function requirePath(line: string, prefix: string, lineNumber: number): string {
+	const value = line.slice(prefix.length).trim();
+	if (!value) throw new Error(`Invalid patch line ${lineNumber}: missing path after '${prefix}'`);
+	return value;
+}
+
+function parseAddFileContent(
+	lines: string[],
+	startIdx: number,
+	endIdx: number,
+): { contents: string; nextIdx: number } {
+	const contentLines: string[] = [];
+	let i = startIdx;
+
+	while (i < endIdx) {
+		const line = lines[i];
+		if (line.startsWith("+")) {
+			contentLines.push(line.slice(1));
+		} else if (line.trim() === "") {
+			break;
+		} else {
+			throw new Error(`Invalid add file line: ${line}`);
+		}
+		i++;
+	}
+
+	return { contents: contentLines.join("\n"), nextIdx: i };
+}
+
+function parseUpdateFileChunks(
+	lines: string[],
+	startIdx: number,
+	endIdx: number,
+): { chunks: UpdateFileChunk[]; nextIdx: number } {
+	const chunks: UpdateFileChunk[] = [];
+	let i = startIdx;
+
+	while (i < endIdx) {
+		const line = lines[i];
+
+		if (isFileSectionHeader(line)) break;
+		if (line.trim() === "") {
+			i++;
+			continue;
+		}
+		if (!line.startsWith("@@")) throw new Error(`Invalid update section line: ${line}`);
+
+		const changeContext = line.slice(2).trim() || undefined;
+		i++;
+
+		const ops: PatchLine[] = [];
+		let isEndOfFile = false;
+
+		while (i < endIdx) {
+			const changeLine = lines[i];
+
+			if (changeLine === "*** End of File") {
+				isEndOfFile = true;
+				i++;
+				break;
+			}
+			if (changeLine.startsWith("@@") || isFileSectionHeader(changeLine)) break;
+			// A blank line ends the chunk; the outer loop decides whether it is a separator or an error.
+			if (changeLine.trim() === "") break;
+
+			if (changeLine.startsWith(" ")) ops.push({ kind: "context", text: changeLine.slice(1) });
+			else if (changeLine.startsWith("-")) ops.push({ kind: "delete", text: changeLine.slice(1) });
+			else if (changeLine.startsWith("+")) ops.push({ kind: "add", text: changeLine.slice(1) });
+			else throw new Error(`Invalid update line: ${changeLine}`);
+
+			i++;
+		}
+
+		chunks.push({ changeContext, lines: ops, isEndOfFile: isEndOfFile || undefined });
+	}
+
+	return { chunks, nextIdx: i };
+}
+
+/**
+ * Parses the patch envelope. Unrecognised lines are an error rather than something to skip: silently
+ * dropping a malformed section would report success while leaving that file untouched.
+ */
 function parsePatch(patchText: string): { hunks: Hunk[] } {
-	const cleaned = stripHeredoc(patchText.trim());
+	const cleaned = stripHeredoc(patchText.trim()).replace(/\r\n/g, "\n");
 	const lines = cleaned.split("\n");
-	const hunks: Hunk[] = [];
 
-	const beginMarker = "*** Begin Patch";
-	const endMarker = "*** End Patch";
-
-	const beginIdx = lines.findIndex((line) => line.trim() === beginMarker);
-	const endIdx = lines.findIndex((line) => line.trim() === endMarker);
+	const beginIdx = lines.findIndex((line) => line.trim() === BEGIN_MARKER);
+	const endIdx = lines.findIndex((line) => line.trim() === END_MARKER);
 
 	if (beginIdx === -1 || endIdx === -1 || beginIdx >= endIdx) {
 		throw new Error("Invalid patch format: missing Begin/End markers");
 	}
 
+	const hunks: Hunk[] = [];
 	let i = beginIdx + 1;
+
 	while (i < endIdx) {
-		const header = parsePatchHeader(lines, i);
-		if (!header) {
+		const line = lines[i];
+		const lineNumber = i + 1;
+
+		if (line.trim() === "") {
 			i++;
 			continue;
 		}
 
-		if (lines[i].startsWith("*** Add File:")) {
-			const { content, nextIdx } = parseAddFileContent(lines, header.nextIdx);
-			hunks.push({ type: "add", path: header.filePath, contents: content });
+		if (line.startsWith(ADD_PREFIX)) {
+			const filePath = requirePath(line, ADD_PREFIX, lineNumber);
+			const { contents, nextIdx } = parseAddFileContent(lines, i + 1, endIdx);
+			hunks.push({ type: "add", path: filePath, contents });
 			i = nextIdx;
-		} else if (lines[i].startsWith("*** Delete File:")) {
-			hunks.push({ type: "delete", path: header.filePath });
-			i = header.nextIdx;
-		} else if (lines[i].startsWith("*** Update File:")) {
-			const { chunks, nextIdx } = parseUpdateFileChunks(lines, header.nextIdx);
-			hunks.push({ type: "update", path: header.filePath, move_path: header.movePath, chunks });
-			i = nextIdx;
-		} else {
-			i++;
+			continue;
 		}
+
+		if (line.startsWith(DELETE_PREFIX)) {
+			const filePath = requirePath(line, DELETE_PREFIX, lineNumber);
+			hunks.push({ type: "delete", path: filePath });
+			i++;
+			continue;
+		}
+
+		if (line.startsWith(UPDATE_PREFIX)) {
+			const filePath = requirePath(line, UPDATE_PREFIX, lineNumber);
+			let movePath: string | undefined;
+			let nextIdx = i + 1;
+
+			if (nextIdx < endIdx && lines[nextIdx].startsWith(MOVE_PREFIX)) {
+				movePath = requirePath(lines[nextIdx], MOVE_PREFIX, nextIdx + 1);
+				nextIdx++;
+			}
+
+			const { chunks, nextIdx: afterChunks } = parseUpdateFileChunks(lines, nextIdx, endIdx);
+			hunks.push({ type: "update", path: filePath, movePath, chunks });
+			i = afterChunks;
+			continue;
+		}
+
+		throw new Error(`Invalid patch line ${lineNumber}: ${lines[i]}`);
 	}
 
 	return { hunks };
@@ -242,32 +249,69 @@ function joinBom(content: string, bom: boolean): string {
 	return bom ? `\uFEFF${content}` : content;
 }
 
-async function readTextFile(filePath: string): Promise<TextFile> {
-	const content = await readFile(filePath, "utf8");
-	const { text, bom } = splitBom(content);
-	return { text, bom, newline: text.includes("\r\n") ? "\r\n" : "\n" };
+/** Splits text into lines that each remember the exact terminator they had, so untouched lines stay byte-identical. */
+function splitLines(text: string): Line[] {
+	const lines: Line[] = [];
+	let start = 0;
+
+	while (start < text.length) {
+		const newlineIdx = text.indexOf("\n", start);
+		if (newlineIdx === -1) {
+			lines.push({ text: text.slice(start), eol: "" });
+			break;
+		}
+		const hasCR = newlineIdx > start && text[newlineIdx - 1] === "\r";
+		lines.push({
+			text: text.slice(start, hasCR ? newlineIdx - 1 : newlineIdx),
+			eol: hasCR ? "\r\n" : "\n",
+		});
+		start = newlineIdx + 1;
+	}
+
+	return lines;
 }
 
-function normalizeNewlines(content: string): string {
-	return content.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+function joinLines(lines: Line[]): string {
+	let text = "";
+	for (const line of lines) text += line.text + line.eol;
+	return text;
 }
 
-function applyNewlineStyle(content: string, newline: "\n" | "\r\n"): string {
-	return newline === "\r\n" ? content.replace(/\n/g, "\r\n") : content;
+function dominantEol(lines: Line[]): string {
+	let crlf = 0;
+	let lf = 0;
+
+	for (const line of lines) {
+		if (line.eol === "\r\n") crlf++;
+		else if (line.eol === "\n") lf++;
+	}
+
+	return crlf > lf ? "\r\n" : "\n";
 }
 
 function normalizeUnicode(str: string): string {
 	return str
 		.replace(/[\u2018\u2019\u201A\u201B]/g, "'")
 		.replace(/[\u201C\u201D\u201E\u201F]/g, '"')
-		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015]/g, "-")
-		.replace(/\u2026/g, "...")
-		.replace(/\u00A0/g, " ");
+		.replace(/[\u2010\u2011\u2012\u2013\u2014\u2015\u2212]/g, "-")
+		.replace(/[\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200A\u202F\u205F\u3000]/g, " ")
+		.replace(/\u00A0/g, " ")
+		.replace(/\u2026/g, "...");
+}
+
+function normalizeForCompare(str: string): string {
+	return normalizeUnicode(str.trim());
 }
 
 type Comparator = (a: string, b: string) => boolean;
 
-function findMatches(lines: string[], pattern: string[], startIndex: number, compare: Comparator, eof: boolean): number[] {
+function findMatches(
+	lines: string[],
+	pattern: string[],
+	startIndex: number,
+	compare: Comparator,
+	eof: boolean,
+): number[] {
 	const matches: number[] = [];
 
 	if (eof) {
@@ -286,7 +330,7 @@ function findMatches(lines: string[], pattern: string[], startIndex: number, com
 		return matches;
 	}
 
-	for (let i = startIndex; i <= lines.length - pattern.length; i++) {
+	for (let i = Math.max(0, startIndex); i <= lines.length - pattern.length; i++) {
 		let matched = true;
 		for (let j = 0; j < pattern.length; j++) {
 			if (!compare(lines[i + j], pattern[j])) {
@@ -306,101 +350,270 @@ function firstUniqueMatch(matches: number[]): number {
 	return matches[0];
 }
 
+/**
+ * Locates `pattern` with decreasing strictness: exact, then ignoring trailing whitespace, then
+ * ignoring surrounding whitespace, then also normalising typographic punctuation. Each level must
+ * match exactly one location; two candidates are reported as ambiguous rather than guessed at.
+ */
 function seekSequence(lines: string[], pattern: string[], startIndex: number, eof = false): number {
 	if (pattern.length === 0) return -1;
 
 	const exact = firstUniqueMatch(findMatches(lines, pattern, startIndex, (a, b) => a === b, eof));
 	if (exact !== -1) return exact;
 
-	const rstrip = firstUniqueMatch(findMatches(lines, pattern, startIndex, (a, b) => a.trimEnd() === b.trimEnd(), eof));
+	const rstrip = firstUniqueMatch(
+		findMatches(lines, pattern, startIndex, (a, b) => a.trimEnd() === b.trimEnd(), eof),
+	);
 	if (rstrip !== -1) return rstrip;
 
-	const trim = firstUniqueMatch(findMatches(lines, pattern, startIndex, (a, b) => a.trim() === b.trim(), eof));
+	const trim = firstUniqueMatch(
+		findMatches(lines, pattern, startIndex, (a, b) => a.trim() === b.trim(), eof),
+	);
 	if (trim !== -1) return trim;
 
-	return firstUniqueMatch(findMatches(lines, pattern, startIndex, (a, b) => normalizeUnicode(a.trim()) === normalizeUnicode(b.trim()), eof));
+	return firstUniqueMatch(
+		findMatches(lines, pattern, startIndex, (a, b) => normalizeForCompare(a) === normalizeForCompare(b), eof),
+	);
 }
 
-function computeReplacements(
-	originalLines: string[],
-	filePath: string,
-	chunks: UpdateFileChunk[],
-): Array<[number, number, string[]]> {
-	const replacements: Array<[number, number, string[]]> = [];
-	let lineIndex = 0;
+function quoteLine(line: string): string {
+	const shown = line.length > 120 ? `${line.slice(0, 117)}...` : line;
+	return JSON.stringify(shown);
+}
 
-	for (const chunk of chunks) {
-		if (chunk.change_context) {
-			const contextIdx = seekSequence(originalLines, [chunk.change_context], lineIndex);
-			if (contextIdx === -2) throw new Error(`Ambiguous context '${chunk.change_context}' in ${filePath}`);
-			if (contextIdx === -1) throw new Error(`Failed to find context '${chunk.change_context}' in ${filePath}`);
-			lineIndex = contextIdx + 1;
-		}
+function describeCandidates(lines: string[], pattern: string[], startIndex: number): string {
+	if (pattern.length === 0) return "";
 
-		if (chunk.old_lines.length === 0) {
-			const insertionIdx =
-				originalLines.length > 0 && originalLines[originalLines.length - 1] === ""
-					? originalLines.length - 1
-					: originalLines.length;
-			replacements.push([insertionIdx, 0, chunk.new_lines]);
-			continue;
-		}
-
-		let pattern = chunk.old_lines;
-		let newSlice = chunk.new_lines;
-		let found = seekSequence(originalLines, pattern, lineIndex, chunk.is_end_of_file);
-
-		if (found === -1 && pattern.length > 0 && pattern[pattern.length - 1] === "") {
-			pattern = pattern.slice(0, -1);
-			if (newSlice.length > 0 && newSlice[newSlice.length - 1] === "") {
-				newSlice = newSlice.slice(0, -1);
+	const numbers: number[] = [];
+	for (let i = Math.max(0, startIndex); i <= lines.length - pattern.length; i++) {
+		let matched = true;
+		for (let j = 0; j < pattern.length; j++) {
+			if (normalizeForCompare(lines[i + j]) !== normalizeForCompare(pattern[j])) {
+				matched = false;
+				break;
 			}
-			found = seekSequence(originalLines, pattern, lineIndex, chunk.is_end_of_file);
 		}
-
-		if (found === -2) {
-			throw new Error(`Ambiguous match for expected lines in ${filePath}:
-${chunk.old_lines.join("\n")}`);
-		}
-
-		if (found !== -1) {
-			replacements.push([found, pattern.length, newSlice]);
-			lineIndex = found + pattern.length;
-		} else {
-			throw new Error(`Failed to find expected lines in ${filePath}:\n${chunk.old_lines.join("\n")}`);
-		}
+		if (matched) numbers.push(i + 1);
 	}
 
-	replacements.sort((a, b) => a[0] - b[0]);
-	return replacements;
+	if (numbers.length < 2) return "";
+
+	const shown = numbers.slice(0, 5).map((number) => `line ${number}`);
+	const suffix = numbers.length > 5 ? ", ..." : "";
+	return `\nCandidate locations: ${shown.join(", ")}${suffix}. Add more context lines or a '@@' anchor to disambiguate.`;
 }
 
-function applyReplacements(lines: string[], replacements: Array<[number, number, string[]]>): string[] {
-	const result = [...lines];
-	for (let i = replacements.length - 1; i >= 0; i--) {
-		const [startIdx, oldLen, newSegment] = replacements[i];
-		result.splice(startIdx, oldLen, ...newSegment);
+function sharedPrefixLength(a: string, b: string): number {
+	const limit = Math.min(a.length, b.length);
+	let i = 0;
+	while (i < limit && a[i] === b[i]) i++;
+	return i;
+}
+
+function describeNearest(lines: string[], pattern: string[], startIndex: number): string {
+	if (pattern.length === 0) return "";
+
+	let bestIndex = -1;
+	let bestScore = 0;
+
+	for (let i = Math.max(0, startIndex); i < lines.length; i++) {
+		let score = 0;
+		while (
+			score < pattern.length &&
+			i + score < lines.length &&
+			normalizeForCompare(lines[i + score]) === normalizeForCompare(pattern[score])
+		) {
+			score++;
+		}
+		if (score > bestScore) {
+			bestScore = score;
+			bestIndex = i;
+		}
 	}
+
+	if (bestIndex >= 0 && bestScore > 0) {
+		const expectedLine = pattern[bestScore] ?? "";
+		const actualLine = lines[bestIndex + bestScore] ?? "";
+		return `\nNearest candidate is at line ${bestIndex + 1}, matching ${bestScore} of ${pattern.length} lines.\n  expected: ${quoteLine(expectedLine)}\n  actual:   ${quoteLine(actualLine)}`;
+	}
+
+	// No line matched at all: fall back to the line that shares the longest run with the first expected
+	// line, which is what a single-line typo looks like.
+	const expectedLine = pattern[0] ?? "";
+	let candidate = -1;
+	let shared = 0;
+
+	for (let i = Math.max(0, startIndex); i < lines.length; i++) {
+		const score = sharedPrefixLength(lines[i], expectedLine);
+		if (score > shared) {
+			shared = score;
+			candidate = i;
+		}
+	}
+
+	if (candidate < 0 || shared === 0) return "";
+
+	const actualLine = lines[candidate];
+	return `\nNearest candidate is at line ${candidate + 1}: the first ${shared} character(s) match, then they differ.\n  expected: ${quoteLine(expectedLine)}\n  actual:   ${quoteLine(actualLine)}`;
+}
+
+function trimTrailingEmptyContext(ops: PatchLine[]): PatchLine[] | null {
+	const last = ops[ops.length - 1];
+	if (!last || last.kind === "add" || last.text !== "") return null;
+	return ops.slice(0, -1);
+}
+
+function oldLinesOf(ops: PatchLine[]): string[] {
+	return ops.filter((op) => op.kind !== "add").map((op) => op.text);
+}
+
+/**
+ * Builds the replacement for one matched region. Context lines are copied from the source line they
+ * matched, so their exact bytes survive even when the patch text spelled them differently; only added
+ * lines take their text from the patch.
+ */
+function buildReplacementLines(
+	ops: PatchLine[],
+	start: number,
+	regionLength: number,
+	source: Line[],
+	fallbackEol: string,
+): Line[] {
+	const regionEnd = start + regionLength;
+	const regionEol =
+		regionLength > 0
+			? source[regionEnd - 1].eol
+			: start > 0
+				? source[start - 1].eol
+				: (source[start]?.eol ?? fallbackEol);
+	const addedEol = regionEol || fallbackEol;
+
+	const result: Line[] = [];
+	let cursor = start;
+
+	for (const op of ops) {
+		if (op.kind === "context") {
+			const line = source[cursor];
+			if (!line) throw new Error("internal error: context line outside the matched region");
+			result.push(line);
+			cursor++;
+		} else if (op.kind === "delete") {
+			cursor++;
+		} else {
+			result.push({ text: op.text, eol: addedEol });
+		}
+	}
+
 	return result;
 }
 
-function deriveNewContentsFromChunks(filePath: string, source: TextFile, chunks: UpdateFileChunk[]) {
-	const normalizedSource = normalizeNewlines(source.text);
-	const hadTrailingNewline = normalizedSource.endsWith("\n");
-	const originalLines = normalizedSource.split("\n");
-	if (originalLines.length > 0 && originalLines[originalLines.length - 1] === "") {
-		originalLines.pop();
+function computeReplacements(source: Line[], filePath: string, chunks: UpdateFileChunk[]): Replacement[] {
+	const texts = source.map((line) => line.text);
+	const fallbackEol = dominantEol(source);
+	const replacements: Replacement[] = [];
+	let lineIndex = 0;
+
+	for (const chunk of chunks) {
+		let contextIndex = -1;
+
+		if (chunk.changeContext) {
+			const found = seekSequence(texts, [chunk.changeContext], lineIndex);
+			if (found === -2) {
+				throw new Error(
+					`Ambiguous context '${chunk.changeContext}' in ${filePath}${describeCandidates(texts, [chunk.changeContext], lineIndex)}`,
+				);
+			}
+			if (found === -1) {
+				throw new Error(
+					`Failed to find context '${chunk.changeContext}' in ${filePath}${describeNearest(texts, [chunk.changeContext], lineIndex)}`,
+				);
+			}
+			lineIndex = found + 1;
+			contextIndex = found;
+		}
+
+		if (oldLinesOf(chunk.lines).length === 0) {
+			// A chunk with no old lines inserts at its anchor when it has one, and at the end of the file otherwise.
+			const insertionIndex = contextIndex >= 0 ? contextIndex + 1 : source.length;
+			replacements.push({
+				start: insertionIndex,
+				oldLength: 0,
+				lines: buildReplacementLines(chunk.lines, insertionIndex, 0, source, fallbackEol),
+			});
+			lineIndex = insertionIndex;
+			continue;
+		}
+
+		let ops = chunk.lines;
+		let pattern = oldLinesOf(ops);
+		let matched = seekSequence(texts, pattern, lineIndex, chunk.isEndOfFile === true);
+
+		if (matched === -1) {
+			// A trailing empty context line usually stands for the file's final newline, which is not a line of its own.
+			const trimmed = trimTrailingEmptyContext(ops);
+			if (trimmed) {
+				const trimmedPattern = oldLinesOf(trimmed);
+				if (trimmedPattern.length > 0) {
+					const retried = seekSequence(texts, trimmedPattern, lineIndex, chunk.isEndOfFile === true);
+					if (retried !== -1) {
+						ops = trimmed;
+						pattern = trimmedPattern;
+						matched = retried;
+					}
+				}
+			}
+		}
+
+		if (matched === -2) {
+			throw new Error(
+				`Ambiguous match for expected lines in ${filePath}:\n${pattern.join("\n")}${describeCandidates(texts, pattern, lineIndex)}`,
+			);
+		}
+		if (matched === -1) {
+			throw new Error(
+				`Failed to find expected lines in ${filePath}:\n${pattern.join("\n")}${describeNearest(texts, pattern, lineIndex)}`,
+			);
+		}
+
+		replacements.push({
+			start: matched,
+			oldLength: pattern.length,
+			lines: buildReplacementLines(ops, matched, pattern.length, source, fallbackEol),
+		});
+		lineIndex = matched + pattern.length;
 	}
 
-	const replacements = computeReplacements(originalLines, filePath, chunks);
-	const newLines = applyReplacements(originalLines, replacements);
+	replacements.sort((a, b) => a.start - b.start);
+	return replacements;
+}
 
-	if (hadTrailingNewline && (newLines.length === 0 || newLines[newLines.length - 1] !== "")) {
-		newLines.push("");
+function deriveNewContentsFromChunks(
+	filePath: string,
+	source: TextFile,
+	chunks: UpdateFileChunk[],
+): { text: string; bom: boolean } {
+	const { text: withoutBom, bom: innerBom } = splitBom(source.text);
+	const bom = source.bom || innerBom;
+	const lines = splitLines(withoutBom);
+	const fallbackEol = dominantEol(lines);
+
+	const replacements = computeReplacements(lines, filePath, chunks);
+	const result = [...lines];
+
+	for (let i = replacements.length - 1; i >= 0; i--) {
+		const replacement = replacements[i];
+		result.splice(replacement.start, replacement.oldLength, ...replacement.lines);
 	}
 
-	const next = splitBom(applyNewlineStyle(newLines.join("\n"), source.newline));
-	return { content: next.text, bom: source.bom || next.bom };
+	// Only the last line of a file may be unterminated; a line that used to end the file keeps that shape.
+	for (let i = 0; i < result.length - 1; i++) {
+		if (result[i].eol === "") result[i].eol = fallbackEol;
+	}
+	if (result.length > 0 && !withoutBom.endsWith("\n")) {
+		result[result.length - 1].eol = "";
+	}
+
+	return { text: joinLines(result), bom };
 }
 
 function countChanges(oldContent: string, newContent: string): { additions: number; deletions: number } {
@@ -465,6 +678,11 @@ function toRelative(cwd: string, filePath: string): string {
 	return path.relative(cwd, filePath).replaceAll("\\", "/");
 }
 
+async function readTextFile(filePath: string): Promise<TextFile> {
+	const content = await readFile(filePath, "utf8");
+	return splitBom(content);
+}
+
 async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: FileChange[]; totalDiff: string }> {
 	const fileChanges: FileChange[] = [];
 	const states = new Map<string, PlannedState>();
@@ -476,11 +694,11 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 
 		try {
 			const source = await readTextFile(filePath);
-			const state: PlannedState = { filePath, text: source.text, bom: source.bom, newline: source.newline, exists: true };
+			const state: PlannedState = { filePath, text: source.text, bom: source.bom, exists: true };
 			states.set(filePath, state);
 			return state;
 		} catch {
-			const state: PlannedState = { filePath, text: "", bom: false, newline: "\n", exists: false };
+			const state: PlannedState = { filePath, text: "", bom: false, exists: false };
 			states.set(filePath, state);
 			return state;
 		}
@@ -504,7 +722,7 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 				const diff = createTwoFilesPatch(filePath, oldContent, next.text);
 				const { additions, deletions } = countChanges(oldContent, next.text);
 				fileChanges.push({ filePath, oldContent, newContent: next.text, type: "add", diff, additions, deletions, bom: next.bom });
-				setState({ filePath, text: next.text, bom: next.bom, newline: "\n", exists: true });
+				setState({ filePath, text: next.text, bom: next.bom, exists: true });
 				totalDiff += diff + "\n";
 				break;
 			}
@@ -514,29 +732,29 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 				if (!state.exists) {
 					throw new Error(`apply_patch verification failed: Failed to read file to update: ${filePath}`);
 				}
-				const source: TextFile = { text: state.text, bom: state.bom, newline: state.newline };
+				const source: TextFile = { text: state.text, bom: state.bom };
 
-				let fileUpdate: { content: string; bom: boolean };
+				let fileUpdate: { text: string; bom: boolean };
 				try {
 					fileUpdate = deriveNewContentsFromChunks(filePath, source, hunk.chunks);
 				} catch (error) {
 					throw new Error(`apply_patch verification failed: ${error}`);
 				}
 
-				const movePath = hunk.move_path ? resolvePatchPath(cwd, hunk.move_path) : undefined;
+				const movePath = hunk.movePath ? resolvePatchPath(cwd, hunk.movePath) : undefined;
 				if (movePath) {
 					const targetState = await getState(movePath);
 					if (targetState.exists && movePath !== filePath) {
 						throw new Error(`apply_patch verification failed: Move target already exists: ${movePath}`);
 					}
 				}
-				const diff = createTwoFilesPatch(filePath, source.text, fileUpdate.content);
-				const { additions, deletions } = countChanges(source.text, fileUpdate.content);
+				const diff = createTwoFilesPatch(filePath, source.text, fileUpdate.text);
+				const { additions, deletions } = countChanges(source.text, fileUpdate.text);
 				fileChanges.push({
 					filePath,
 					oldContent: source.text,
-					newContent: fileUpdate.content,
-					type: hunk.move_path ? "move" : "update",
+					newContent: fileUpdate.text,
+					type: hunk.movePath ? "move" : "update",
 					movePath,
 					diff,
 					additions,
@@ -544,10 +762,10 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 					bom: fileUpdate.bom,
 				});
 				if (movePath) {
-					setState({ filePath, text: "", bom: false, newline: "\n", exists: false });
-					setState({ filePath: movePath, text: fileUpdate.content, bom: fileUpdate.bom, newline: state.newline, exists: true });
+					setState({ filePath, text: "", bom: false, exists: false });
+					setState({ filePath: movePath, text: fileUpdate.text, bom: fileUpdate.bom, exists: true });
 				} else {
-					setState({ filePath, text: fileUpdate.content, bom: fileUpdate.bom, newline: state.newline, exists: true });
+					setState({ filePath, text: fileUpdate.text, bom: fileUpdate.bom, exists: true });
 				}
 				totalDiff += diff + "\n";
 				break;
@@ -567,7 +785,7 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 					deletions: source.text.split("\n").length,
 					bom: source.bom,
 				});
-				setState({ filePath, text: "", bom: false, newline: "\n", exists: false });
+				setState({ filePath, text: "", bom: false, exists: false });
 				totalDiff += diff + "\n";
 				break;
 			}
@@ -577,19 +795,39 @@ async function planChanges(hunks: Hunk[], cwd: string): Promise<{ fileChanges: F
 	return { fileChanges, totalDiff };
 }
 
+/**
+ * Writes through a temporary file in the same directory so a failed write cannot leave a truncated
+ * file behind. An existing symlink is resolved first, otherwise the rename would replace the link.
+ */
+async function writeFileAtomic(filePath: string, contents: string): Promise<void> {
+	const target = await realpath(filePath).catch(() => filePath);
+	await mkdir(path.dirname(target), { recursive: true });
+
+	const tempPath = path.join(
+		path.dirname(target),
+		`.${path.basename(target)}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`,
+	);
+
+	try {
+		await writeFile(tempPath, contents, "utf8");
+		await rename(tempPath, target);
+	} catch (error) {
+		await rm(tempPath, { force: true });
+		throw error;
+	}
+}
+
 async function applyChanges(fileChanges: FileChange[]): Promise<void> {
 	for (const change of fileChanges) {
 		switch (change.type) {
 			case "add":
 			case "update":
-				await mkdir(path.dirname(change.filePath), { recursive: true });
-				await writeFile(change.filePath, joinBom(change.newContent, change.bom), "utf8");
+				await writeFileAtomic(change.filePath, joinBom(change.newContent, change.bom));
 				break;
 
 			case "move":
 				if (!change.movePath) break;
-				await mkdir(path.dirname(change.movePath), { recursive: true });
-				await writeFile(change.movePath, joinBom(change.newContent, change.bom), "utf8");
+				await writeFileAtomic(change.movePath, joinBom(change.newContent, change.bom));
 				await rm(change.filePath, { force: true });
 				break;
 
@@ -598,6 +836,15 @@ async function applyChanges(fileChanges: FileChange[]): Promise<void> {
 				break;
 		}
 	}
+}
+
+const MAX_DRY_RUN_DIFF_CHARS = 8000;
+
+function formatDryRunDiff(totalDiff: string): string {
+	const trimmed = totalDiff.trim();
+	if (!trimmed) return "";
+	if (trimmed.length <= MAX_DRY_RUN_DIFF_CHARS) return trimmed;
+	return `${trimmed.slice(0, MAX_DRY_RUN_DIFF_CHARS)}\n[diff truncated]`;
 }
 
 export default function applyPatchExtension(pi: ExtensionAPI) {
@@ -612,7 +859,13 @@ export default function applyPatchExtension(pi: ExtensionAPI) {
 			"apply_patch operations must use *** Add File:, *** Delete File:, or *** Update File: headers.",
 			"apply_patch new file content lines must be prefixed with +.",
 			"apply_patch paths may be relative to the current workspace or absolute. Relative paths are resolved against the current workspace and may include '..'.",
+			"Pass dryRun to apply_patch to validate a patch and preview its diff before writing.",
 		],
+		annotations: {
+			readOnlyHint: false,
+			destructiveHint: true,
+			idempotentHint: false,
+		},
 		parameters: Parameters,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (signal?.aborted) throw new Error("aborted");
@@ -631,6 +884,7 @@ export default function applyPatchExtension(pi: ExtensionAPI) {
 				throw new Error("apply_patch verification failed: no hunks found");
 			}
 
+			const dryRun = params.dryRun === true;
 			const { fileChanges, totalDiff } = await planChanges(hunks, ctx.cwd);
 			const files = fileChanges.map((change) => ({
 				filePath: change.filePath,
@@ -655,14 +909,22 @@ export default function applyPatchExtension(pi: ExtensionAPI) {
 			// 	if (!ok) throw new Error("apply_patch cancelled by user");
 			// }
 
-			await applyChanges(fileChanges);
+			if (!dryRun) await applyChanges(fileChanges);
 
 			const summaryLines = fileChanges.map((change) => {
 				if (change.type === "add") return `A ${toRelative(ctx.cwd, change.filePath)}`;
 				if (change.type === "delete") return `D ${toRelative(ctx.cwd, change.filePath)}`;
 				return `M ${toRelative(ctx.cwd, change.movePath ?? change.filePath)}`;
 			});
-			const output = `Success. Updated the following files:\n${summaryLines.join("\n")}`;
+
+			const header = dryRun
+				? "Dry run: no files were written. The patch would update:"
+				: "Success. Updated the following files:";
+			let output = `${header}\n${summaryLines.join("\n")}`;
+			if (dryRun) {
+				const diff = formatDryRunDiff(totalDiff);
+				if (diff) output += `\n\n${diff}`;
+			}
 
 			return {
 				content: [{ type: "text", text: output }],
@@ -670,6 +932,7 @@ export default function applyPatchExtension(pi: ExtensionAPI) {
 					diff: totalDiff,
 					files,
 					diagnostics: {},
+					dryRun,
 				},
 			};
 		},

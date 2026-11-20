@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ type RegisteredTool = {
 	name: string;
 	execute: (
 		toolCallId: string,
-		params: { patchText: string },
+		params: { patchText: string; dryRun?: boolean },
 		signal: AbortSignal | undefined,
 		onUpdate: unknown,
 		ctx: { cwd: string },
@@ -23,7 +23,9 @@ beforeEach(async () => {
 	let registered: RegisteredTool | undefined;
 	mock.module("typebox", () => ({
 		Type: {
+			Boolean: (schema: unknown) => schema,
 			Object: (schema: unknown) => schema,
+			Optional: (schema: unknown) => schema,
 			String: (schema: unknown) => schema,
 		},
 	}));
@@ -44,6 +46,10 @@ afterEach(async () => {
 
 async function apply(patchText: string) {
 	return tool.execute("test-call", { patchText }, undefined, undefined, { cwd });
+}
+
+async function applyDryRun(patchText: string) {
+	return tool.execute("test-call", { patchText, dryRun: true }, undefined, undefined, { cwd });
 }
 
 async function text(relativePath: string) {
@@ -398,5 +404,233 @@ one
 -abc
 +ABC
 *** End Patch`, "Failed to find expected lines");
+	});
+
+	test("preserves mixed line endings when editing one line", async () => {
+		await writeFile(join(cwd, "mixed.txt"), "one\r\ntwo\nthree\r\nfour\n");
+
+		await apply(`*** Begin Patch
+*** Update File: mixed.txt
+@@
+-two
++TWO
+*** End Patch`);
+
+		expect(await text("mixed.txt")).toBe("one\r\nTWO\nthree\r\nfour\n");
+	});
+
+	test("keeps the exact bytes of context lines", async () => {
+		await writeFile(join(cwd, "spaces.txt"), "alpha   \nbeta\t\ngamma  \n");
+
+		await apply(`*** Begin Patch
+*** Update File: spaces.txt
+@@
+ alpha
+-beta
++BETA
+ gamma
+*** End Patch`);
+
+		expect(await text("spaces.txt")).toBe("alpha   \nBETA\ngamma  \n");
+	});
+
+	test("uses the file's line ending for added lines", async () => {
+		await writeFile(join(cwd, "crlf-add.txt"), "a\r\nb\r\n");
+
+		await apply(`*** Begin Patch
+*** Update File: crlf-add.txt
+@@
+ a
++x
+ b
+*** End Patch`);
+
+		const bytes = await readFile(join(cwd, "crlf-add.txt"));
+		expect(bytes.toString("utf8")).toBe("a\r\nx\r\nb\r\n");
+	});
+
+	test("appends to a file that has no final newline", async () => {
+		await writeFile(join(cwd, "noeol.txt"), "a");
+
+		await apply(`*** Begin Patch
+*** Update File: noeol.txt
+@@
+ a
++b
+*** End Patch`);
+
+		expect(await text("noeol.txt")).toBe("a\nb");
+	});
+
+	test("appends after a trailing blank line", async () => {
+		await writeFile(join(cwd, "blank.txt"), "a\n\n");
+
+		await apply(`*** Begin Patch
+*** Update File: blank.txt
+@@
+ a
++b
+*** End Patch`);
+
+		expect(await text("blank.txt")).toBe("a\nb\n\n");
+	});
+
+	test("preserves a byte order mark", async () => {
+		await writeFile(join(cwd, "bom.txt"), "\uFEFFa\nb\n");
+
+		await apply(`*** Begin Patch
+*** Update File: bom.txt
+@@
+-b
++B
+*** End Patch`);
+
+		expect(await text("bom.txt")).toBe("\uFEFFa\nB\n");
+	});
+
+	test("matches typographic punctuation and wide spaces", async () => {
+		await writeFile(join(cwd, "unicode.txt"), "a\u2212b\nx\u2003y\n");
+
+		await apply(`*** Begin Patch
+*** Update File: unicode.txt
+@@
+-a-b
++A-B
+ x y
+*** End Patch`);
+
+		expect(await text("unicode.txt")).toBe("A-B\nx\u2003y\n");
+	});
+
+	test("anchors a pure insertion at its @@ context", async () => {
+		await writeFile(join(cwd, "anchor.js"), "function a(){}\nfunction b(){}\nfunction c(){}\n");
+
+		await apply(`*** Begin Patch
+*** Update File: anchor.js
+@@ function b(){}
++// between
+*** End Patch`);
+
+		expect(await text("anchor.js")).toBe("function a(){}\nfunction b(){}\n// between\nfunction c(){}\n");
+	});
+
+	test("*** End of File anchors the match to the end", async () => {
+		await writeFile(join(cwd, "eof.txt"), "b\na\nb\n");
+
+		await apply(`*** Begin Patch
+*** Update File: eof.txt
+@@
+-b
++B
+*** End of File
+*** End Patch`);
+
+		expect(await text("eof.txt")).toBe("b\na\nB\n");
+	});
+
+	test("tolerates a trailing empty context line", async () => {
+		await writeFile(join(cwd, "tail.txt"), "a\nb\n");
+
+		await apply("*** Begin Patch\n*** Update File: tail.txt\n@@\n b\n+x\n \n*** End Patch");
+
+		expect(await text("tail.txt")).toBe("a\nb\nx\n");
+	});
+
+	test("rejects a malformed section header instead of skipping it", async () => {
+		await writeFile(join(cwd, "a.txt"), "a\n");
+		await writeFile(join(cwd, "b.txt"), "c\n");
+
+		await expectRejectsWith(`*** Begin Patch
+*** Update File: a.txt
+@@
+-a
++A
+*** Update File : b.txt
+@@
+-c
++C
+*** End Patch`, "Invalid update line: *** Update File : b.txt");
+
+		expect(await text("a.txt")).toBe("a\n");
+		expect(await text("b.txt")).toBe("c\n");
+	});
+
+	test("reports the nearest candidate when expected lines are missing", async () => {
+		await writeFile(join(cwd, "nearest.txt"), "const answer = 42;\n");
+
+		await expectRejectsWith(`*** Begin Patch
+*** Update File: nearest.txt
+@@
+-const answer = 43;
++const answer = 44;
+*** End Patch`, "Nearest candidate is at line 1");
+
+		expect(await text("nearest.txt")).toBe("const answer = 42;\n");
+	});
+
+	test("lists candidate line numbers when a match is ambiguous", async () => {
+		await writeFile(join(cwd, "dup.txt"), "same\nmid\nsame\n");
+
+		await expectRejectsWith(`*** Begin Patch
+*** Update File: dup.txt
+@@
+-same
++SAME
+*** End Patch`, "Candidate locations: line 1, line 3");
+
+		expect(await text("dup.txt")).toBe("same\nmid\nsame\n");
+	});
+
+	test("dryRun reports the diff without writing", async () => {
+		await writeFile(join(cwd, "dry.txt"), "a\n");
+
+		const result = await applyDryRun(`*** Begin Patch
+*** Update File: dry.txt
+@@
+-a
++b
+*** End Patch`);
+
+		expect(await text("dry.txt")).toBe("a\n");
+		expect(result.content[0].text).toContain("Dry run");
+		expect(result.content[0].text).toContain("+b");
+	});
+
+	test("dryRun does not create files", async () => {
+		const result = await applyDryRun(`*** Begin Patch
+*** Add File: dry-new.txt
++new
+*** End Patch`);
+
+		expect(exists("dry-new.txt")).toBe(false);
+		expect(result.content[0].text).toContain("A dry-new.txt");
+	});
+
+	test("writes through a symlink without replacing the link", async () => {
+		await writeFile(join(cwd, "real.txt"), "a\n");
+		await symlink(join(cwd, "real.txt"), join(cwd, "link.txt"));
+
+		await apply(`*** Begin Patch
+*** Update File: link.txt
+@@
+-a
++b
+*** End Patch`);
+
+		expect((await lstat(join(cwd, "link.txt"))).isSymbolicLink()).toBe(true);
+		expect(await text("real.txt")).toBe("b\n");
+	});
+
+	test("leaves no temporary files behind", async () => {
+		await writeFile(join(cwd, "clean.txt"), "a\n");
+
+		await apply(`*** Begin Patch
+*** Update File: clean.txt
+@@
+-a
++b
+*** End Patch`);
+
+		expect((await readdir(cwd)).filter((name) => name.includes(".tmp"))).toEqual([]);
 	});
 });
