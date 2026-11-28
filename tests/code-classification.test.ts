@@ -28,6 +28,7 @@ describe("code extension classification", () => {
 			"extensions/code/agents/structured-delegation.ts",
 			"extensions/code/methodology/methodology.ts",
 			"extensions/code/methodology/brainstorming.ts",
+			"extensions/code/methodology/project-standards.ts",
 			"extensions/code/research/research.ts",
 			"extensions/code/research/exa-mcp.ts",
 			"extensions/code/research/markitdown-mcp.ts",
