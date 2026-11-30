@@ -139,6 +139,19 @@ describe("Anthropic cache keepalive", () => {
     expect(shutdown.sent).toEqual([]);
   });
 
+  test("drops a ping that was dispatched before off", async () => {
+    const { sent, emit, command, userRun, notes } = setup();
+    await command("on");
+    userRun();
+    jest.advanceTimersByTime(290 * SECOND);
+    expect(sent).toEqual([PING_PROMPT]);
+
+    await command("off");
+    expect(notes.at(-1)).toContain("keepalive off");
+    expect(emit("input", { source: "extension", text: PING_PROMPT })).toEqual({ action: "handled" });
+    expect(emit("input", { source: "interactive", text: "hi" })).toBeUndefined();
+  });
+
   test("does not ping while the session is busy and resumes when it settles", async () => {
     const { ctx, sent, userRun, command } = setup();
     await command("on");

@@ -76,6 +76,11 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
   });
 
   pi.on("input", (event) => {
+    // A ping dispatched before "off" must not reach the model.
+    if (event.source === "extension" && event.text === PING_PROMPT && !enabled) {
+      pingQueued = false;
+      return { action: "handled" };
+    }
     if (event.source !== "extension") realInput();
   });
 
@@ -129,7 +134,7 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
         enabled = false;
         pings = 0;
         clearTimer();
-        ctx.ui.notify("keepalive off", "info");
+        ctx.ui.notify("keepalive off: no more pings; the cache will expire after its TTL", "info");
       } else if (command === "") {
         const next = nextPingAt === undefined ? "" : `, next ping in ${Math.max(0, Math.round((nextPingAt - Date.now()) / 1000))}s`;
         ctx.ui.notify(enabled ? `keepalive on: ${pings}/${MAX_PINGS} pings${next}` : "keepalive off", "info");
