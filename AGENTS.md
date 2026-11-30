@@ -129,6 +129,16 @@ Tool policies block tools by name, so a tool that can run commands or change fil
 - **Sequential execution.** Tool calls in one assistant turn run in parallel unless a tool declares otherwise; the terminal tools declare `sequential` because their order is part of their meaning.
 - **Empty optional strings.** Models fill optional string parameters with `""`. An empty `prompt` means none was given; treating it as an expression would match any output.
 
+#### Prompt Cache Keepalive
+
+`extensions/cache/anthropic-cache-keepalive.ts` provides `/keepalive on|off` (bare `/keepalive` shows status). It is off by default and per session. While on and the session is idle, it sends the user message `[keepalive] Reply only "ok".` so Anthropic's 5-minute prompt cache of the whole conversation survives a slow reply. Several constraints cannot be seen from the code:
+
+- **Why not pi's native `cacheWarming`.** Native warming replays the last request without touching history, which is cleaner, but it only runs for models that declare a `promptCache` lifetime, it is disabled for Anthropic models with budget-based thinking (`fk_free_proxy_claude`), it is gated on a $0.05 expected-savings estimate, and its idle horizon is a fixed 30 minutes. This extension sends a real message, so it works with any thinking mode and runs up to an hour, at the price of leaving the ping and its `ok` reply in the history. That price was accepted on purpose.
+- **Bounds.** The interval is 290 s and the extension turns itself off after 12 consecutive pings (about 1 hour). Each ping costs a cache read of the whole prefix (about 0.1x input price); a lost cache costs about 1.15x more than a read, so beyond roughly 11 pings letting the cache expire is cheaper.
+- **Timing base.** The next ping is due 290 s after the last provider request was sent, not after `agent_end`, because a long streamed answer would otherwise eat the margin. Whether Anthropic counts the TTL from request start or end is unverified; check `usage.cache_read_input_tokens` of the first reply after an idle gap.
+- **Ping runs are tool-less.** `tool_call` is blocked while a ping run is active, so the model cannot act on the ping. Real user input resets the ping count and clears the pending timer. Never change thinking settings for a ping: that invalidates the cached messages.
+- **Anthropic only.** The command refuses other APIs, and a model switch to another API turns the keepalive off.
+
 ### Sub-agents
 
 Named sub-agents are registered through TypeScript index files, not by automatically scanning Markdown files:

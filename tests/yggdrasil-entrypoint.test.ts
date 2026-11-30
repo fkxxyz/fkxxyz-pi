@@ -17,6 +17,7 @@ describe("yggdrasil entrypoint", () => {
 		const source = await readFile(resolve("extensions/entrypoints/yggdrasil-other.ts"), "utf8");
 
 		expect(source).toContain('await load("../system-prompt/simplify-system-prompt.ts");');
+		expect(source).toContain('await load("../cache/anthropic-cache-keepalive.ts");');
 		expect(source).not.toContain("../system-prompt/load-agents-md.ts");
 		expect(source).toContain('await load("../interaction/interaction.ts");');
 		expect(source).toContain('await load("../code/tools/tools.ts");');
