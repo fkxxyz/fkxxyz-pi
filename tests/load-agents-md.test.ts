@@ -101,6 +101,29 @@ describe("load AGENTS.md system prompt extension", () => {
 		});
 	}
 
+	test("keeps the first session snapshot when AGENTS.md changes mid-session", async () => {
+		await withTempWorkspace(async (root) => {
+			await writeFile(join(root, "AGENTS.md"), "# First Rules");
+
+			const handlers: any[] = [];
+			const { default: loadAgentsMd } = await import("../extensions/system-prompt/load-agents-md.ts");
+			loadAgentsMd({
+				on(eventName: string, handler: any) {
+					if (eventName === "before_agent_start") handlers.push(handler);
+				},
+			} as never);
+
+			const event = { systemPrompt: "Base prompt", systemPromptOptions: { cwd: root } };
+			const first = await handlers[0](event);
+
+			await writeFile(join(root, "AGENTS.md"), "# Second Rules");
+			const second = await handlers[0](event);
+
+			expect(first.systemPrompt).toContain("# First Rules");
+			expect(second.systemPrompt).toBe(first.systemPrompt);
+		});
+	});
+
 	test("default preset loads AGENTS.md after the simplified system prompt", async () => {
 		const preset = JSON.parse(await readFile(resolve("extensions/entrypoints/default-preset.json"), "utf8"));
 
