@@ -4,12 +4,7 @@ These five executable scripts are copied from `mcp-shell/bin`. The `limit-search
 
 `rg`, `find`, `fd`, and `grep` receive a 200ms wall-clock execution budget. GNU `timeout` sends SIGTERM at the deadline and escalates to SIGKILL after another 50ms. Ordinary timeout returns status 124 and prints `MCP_SEARCH_TIMEOUT`; forced SIGKILL can return 137. Output produced before termination remains available.
 
-For a search that intentionally needs more time, add `--unsafe` anywhere in its arguments:
-
-```bash
-rg --unsafe "pattern" /large/path
-find /large/path --unsafe -name "*.json"
-```
+Never add `--unsafe` on your own initiative. Broad disk scans wear the disk and shorten its life. Ask the user for permission first, stating the path, the reason, and why a narrower search cannot answer the question. Use `--unsafe` only after explicit agreement.
 
 The wrapper removes `--unsafe` before invoking the real command. It resolves the underlying executable through the rest of PATH, skipping its own directory, including symlink aliases. Commands keep their original arguments, output, and exit codes when they finish within the budget.
 
