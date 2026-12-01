@@ -6,9 +6,15 @@ const PING_INTERVAL_MS = 290_000;
 // 12 pings at 290 s is about one hour; past ~11 pings letting the cache expire is cheaper.
 const MAX_PINGS = 12;
 const ANTHROPIC_API = "anthropic-messages";
+const CHANGED_OFF = "keepalive off: the model or thinking level changed, so the cached prefix is gone";
 
 function isAnthropic(ctx: ExtensionContext): boolean {
   return ctx.model?.api === ANTHROPIC_API;
+}
+
+// What the cache is keyed on, besides the prompt itself: provider, model id and thinking level.
+function selectionOf(ctx: ExtensionContext, thinking: string): string {
+  return JSON.stringify([ctx.model?.provider ?? "", ctx.model?.id ?? "", thinking]);
 }
 
 export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
@@ -17,6 +23,8 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
   let pingQueued = false; // a ping was sent and its run has not started
   let pingRunning = false; // the active run is a ping
   let lastRequestAt: number | undefined; // when the last provider request was sent
+  let requestSelection: string | undefined; // selection of the last provider request
+  let requestModel: string | undefined; // model field actually sent by the last provider request
   let timer: ReturnType<typeof setTimeout> | undefined;
   let nextPingAt: number | undefined;
 
@@ -31,6 +39,15 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
     pings = 0;
     clearTimer();
     ctx.ui.notify(reason, "info");
+  }
+
+  // The cached prefix is gone (compaction, or a selection change while off): timing restarts at the next real request.
+  function forgetCache() {
+    pings = 0;
+    clearTimer();
+    lastRequestAt = undefined;
+    requestSelection = undefined;
+    requestModel = undefined;
   }
 
   function realInput() {
@@ -59,6 +76,10 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
       disable(ctx, "keepalive off: the current model is not an Anthropic Messages model");
       return;
     }
+    if (requestSelection !== selectionOf(ctx, pi.getThinkingLevel())) {
+      disable(ctx, CHANGED_OFF);
+      return;
+    }
     // A busy session reschedules itself when its run settles.
     if (!ctx.isIdle()) return;
     pings++;
@@ -71,8 +92,37 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
     }
   }
 
-  pi.on("before_provider_request", () => {
+  pi.on("before_provider_request", (event, ctx) => {
+    const sent = (event.payload as { model?: unknown } | null | undefined)?.model;
+    const model = typeof sent === "string" ? sent : undefined;
+    const selection = selectionOf(ctx, pi.getThinkingLevel());
+    // A virtual model can resolve to another physical model per request, which changes the cache too.
+    if (
+      enabled &&
+      requestSelection !== undefined &&
+      (requestSelection !== selection || (requestModel !== undefined && requestModel !== model))
+    ) {
+      disable(ctx, CHANGED_OFF);
+    }
+    requestSelection = selection;
+    requestModel = model;
     lastRequestAt = Date.now();
+  });
+
+  pi.on("model_select", (event, ctx) => {
+    const same = event.previousModel?.provider === event.model.provider && event.previousModel?.id === event.model.id;
+    if (enabled && !same) disable(ctx, "keepalive off: the model changed, so the cached prefix is gone");
+  });
+
+  pi.on("thinking_level_select", (event, ctx) => {
+    if (enabled && event.level !== event.previousLevel) {
+      disable(ctx, "keepalive off: the thinking level changed, so the cached prefix is gone");
+    }
+  });
+
+  // Compaction rewrites the prefix. Stay on, but count from the next real request.
+  pi.on("session_compact", () => {
+    if (enabled) forgetCache();
   });
 
   pi.on("input", (event) => {
@@ -125,6 +175,8 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
         }
         enabled = true;
         pings = 0;
+        // The cache was keyed on another selection (changed while off): wait for the next real request.
+        if (requestSelection !== selectionOf(ctx, pi.getThinkingLevel())) forgetCache();
         if (ctx.isIdle()) schedule(ctx);
         ctx.ui.notify(
           `keepalive on: ping every ${PING_INTERVAL_MS / 1000}s while idle, up to ${MAX_PINGS} pings`,

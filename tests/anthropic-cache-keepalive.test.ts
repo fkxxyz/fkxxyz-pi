@@ -7,15 +7,17 @@ function setup(api = "anthropic-messages") {
   const handlers = new Map<string, (event: any, ctx: any) => any>();
   const commands = new Map<string, any>();
   const sent: string[] = [];
+  const state = { thinking: "medium" };
   keepalive({
     on: (name: string, handler: any) => handlers.set(name, handler),
     registerCommand: (name: string, options: any) => commands.set(name, options),
     sendUserMessage: (text: string) => sent.push(text),
+    getThinkingLevel: () => state.thinking,
   } as never);
 
   const notes: string[] = [];
   const ctx = {
-    model: { api },
+    model: { api, provider: "fk", id: "claude-a" },
     idle: true,
     isIdle() {
       return this.idle;
@@ -40,7 +42,7 @@ function setup(api = "anthropic-messages") {
     emit("before_provider_request", { payload: {} });
     emit("agent_settled", { aborted: false });
   };
-  return { ctx, notes, sent, emit, command, userRun, pingRun };
+  return { ctx, state, notes, sent, emit, command, userRun, pingRun };
 }
 
 describe("Anthropic cache keepalive", () => {
@@ -150,6 +152,68 @@ describe("Anthropic cache keepalive", () => {
     expect(notes.at(-1)).toContain("keepalive off");
     expect(emit("input", { source: "extension", text: PING_PROMPT })).toEqual({ action: "handled" });
     expect(emit("input", { source: "interactive", text: "hi" })).toBeUndefined();
+  });
+
+  test("turns off at once when the model changes, and not for the same model", async () => {
+    const { ctx, notes, sent, emit, command, userRun } = setup();
+    await command("on");
+    userRun();
+    const previous = ctx.model;
+    emit("model_select", { model: { ...previous }, previousModel: previous, source: "set" });
+    expect(notes.at(-1)).toContain("keepalive on");
+    ctx.model = { ...previous, id: "claude-b" };
+    emit("model_select", { model: ctx.model, previousModel: previous, source: "set" });
+    expect(notes.at(-1)).toContain("the model changed");
+    jest.advanceTimersByTime(600 * SECOND);
+    expect(sent).toEqual([]);
+  });
+
+  test("turns off at once when the thinking level changes", async () => {
+    const { state, notes, sent, emit, command, userRun } = setup();
+    await command("on");
+    userRun();
+    state.thinking = "high";
+    emit("thinking_level_select", { level: "high", previousLevel: "medium" });
+    expect(notes.at(-1)).toContain("the thinking level changed");
+    jest.advanceTimersByTime(600 * SECOND);
+    expect(sent).toEqual([]);
+  });
+
+  test("turns off at the next request when a virtual model resolves to another model", async () => {
+    const { notes, sent, emit, command } = setup();
+    await command("on");
+    emit("before_provider_request", { payload: { model: "claude-a" } });
+    emit("before_provider_request", { payload: { model: "claude-b" } });
+    expect(notes.at(-1)).toContain("the model or thinking level changed");
+    jest.advanceTimersByTime(600 * SECOND);
+    expect(sent).toEqual([]);
+  });
+
+  test("compaction keeps it on and restarts the count at the next real request", async () => {
+    const { notes, sent, emit, command, userRun } = setup();
+    await command("on");
+    userRun();
+    jest.advanceTimersByTime(290 * SECOND);
+    expect(sent).toEqual([PING_PROMPT]);
+    emit("session_compact", {});
+    jest.advanceTimersByTime(600 * SECOND);
+    expect(sent).toEqual([PING_PROMPT]);
+    expect(notes.some((note) => note.startsWith("keepalive off"))).toBe(false);
+    userRun();
+    jest.advanceTimersByTime(290 * SECOND);
+    expect(sent).toEqual([PING_PROMPT, PING_PROMPT]);
+  });
+
+  test("turning on after a model change while off waits for the next real request", async () => {
+    const { ctx, sent, emit, command, userRun } = setup();
+    userRun();
+    ctx.model = { ...ctx.model, id: "claude-b" };
+    await command("on");
+    jest.advanceTimersByTime(600 * SECOND);
+    expect(sent).toEqual([]);
+    userRun();
+    jest.advanceTimersByTime(290 * SECOND);
+    expect(sent).toEqual([PING_PROMPT]);
   });
 
   test("does not ping while the session is busy and resumes when it settles", async () => {
