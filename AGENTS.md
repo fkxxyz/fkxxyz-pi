@@ -140,6 +140,17 @@ Tool policies block tools by name, so a tool that can run commands or change fil
 - **Selection changes.** The cache is keyed on provider, model id and thinking level, so any change of these turns the keepalive off at once (`model_select`, `thinking_level_select`). A virtual model can resolve to another physical model per request; the extension compares the `model` field of each provider request and turns off when it changes. Compaction rewrites the prefix: it keeps the keepalive on, clears the count and starts timing at the next real request, so nothing is pinged for a cache that does not exist yet.
 - **Anthropic only.** The command refuses other APIs, and a model switch to another API turns the keepalive off.
 
+#### Cache-Window Timeout Guard
+
+The same extension also keeps a tool from outliving the prompt cache. Anthropic counts the cache lifetime from the last provider request, so anything that keeps the agent busy longer than that window — a slow reply plus a long tool call with no request in between — makes the next request rewrite the whole prefix instead of reading it. This is not a rare edge: in session `01a22a4b` a 63.9 s reply followed by a 285 s bash call left 348.8 s between requests, so the next request wrote 132 749 tokens to the cache where a hit would have read the 121 794-token prefix and written only the ~11 k new tokens. Measured over that session, hits still occurred up to 315 s and the smallest miss was at 348 s.
+
+The guard therefore shortens a tool's own timeout instead of interrupting anything. At `tool_call` it computes the rest of the 295 s window and, for a tool that accepts a `timeout`, writes that budget into `event.input.timeout` when the declared timeout is longer or missing. Pi's timeout then stops the command normally, the model receives a result, and the next request is sent while the prefix is still cached. When less than 5 s remain the call is blocked instead, because starting a command that dies in two seconds is worse than telling the model to background it. A `tool_result` handler appends one explanation, and only when the failure text matches the budget it imposed, so unrelated errors keep their own message.
+
+- **Scope.** Only `bash` and `powershell` declare a timeout, so the guard covers exactly those. Tools without one — sub-agents, MCP calls, fetches — can still outlive the window; covering them would require aborting the run, which was rejected as too destructive. A reply that streams for longer than the window on its own is covered by neither mechanism.
+- **Always on for Anthropic models.** The 5-minute TTL belongs to the provider, not to `/keepalive on`, so the guard does not wait for the command. Non-Anthropic models are untouched.
+- **295 s, not 300 s.** A shell that ignores SIGTERM gets SIGKILL 5 s later, so the budget plus that grace period lands exactly on the deadline. The trade-off is that a long reply shrinks the tool budget for the whole turn; the guard is deliberately conservative rather than cost-free.
+- **Cost.** A clamped command loses the work it had done, so the explanation tells the model to background long work or split it. That loss is the accepted price of never rewriting a large prefix because of a silent run.
+
 ### Sub-agents
 
 Named sub-agents are registered through TypeScript index files, not by automatically scanning Markdown files:
@@ -214,10 +225,10 @@ Markdown files under `~/pi/agents/` are prompt assets only when referenced expli
 
 Store reusable prompt documents under `~/pi/prompts/` when they are standalone prompt assets, templates, or compatibility pointers. Prompt-writing standards that should be invoked as reusable behavior belong in skills under `~/agents/skills/`.
 
-Before designing, editing, reviewing, or writing any prompt-like artifact, including this `AGENTS.md`, use the `prompt-best-practices` skill and read its full reference document:
+Before designing, editing, reviewing, or writing any prompt-like artifact, including this `AGENTS.md`, use the `prompt-best-practices` skill. Its complete standard is contained in:
 
 ```text
-~/agents/skills/prompt-best-practices/prompt-best-practices.md
+~/agents/skills/prompt-best-practices/SKILL.md
 ```
 
 Apply that standard when updating this document: explain the maintenance context, desired outcomes, and important boundaries instead of accumulating brittle commands. This matters because `AGENTS.md` is prompt-loaded guidance; unclear or over-prescriptive edits can make future workspace maintenance less reliable.

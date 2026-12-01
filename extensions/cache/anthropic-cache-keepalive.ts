@@ -1,12 +1,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-// Design and constraints: AGENTS.md, "Prompt Cache Keepalive".
+// Design and constraints: AGENTS.md, "Prompt Cache Keepalive" and "Cache-Window Timeout Guard".
 export const PING_PROMPT = '[keepalive] Reply only "ok".';
 const PING_INTERVAL_MS = 290_000;
 // 12 pings at 290 s is about one hour; past ~11 pings letting the cache expire is cheaper.
 const MAX_PINGS = 12;
 const ANTHROPIC_API = "anthropic-messages";
 const CHANGED_OFF = "keepalive off: the model or thinking level changed, so the cached prefix is gone";
+// A tool that runs past the cache window makes the next request rewrite the whole prefix. Bash gets
+// SIGKILL 5 s after SIGTERM, so 295 s plus that margin lands on the 5-minute TTL.
+const CACHE_WINDOW_MS = 295_000;
+// Below this the clamp would kill the command almost immediately, so refuse to start it instead.
+const MIN_TOOL_BUDGET_MS = 5_000;
+const GUARD_NOTE =
+  "[cache guard] This command was stopped because the prompt cache expires five minutes after the last request, and a longer silent run would have rewritten the whole prefix. Run long work in the background and check on it in a later turn, or split it into steps that finish sooner.";
 
 function isAnthropic(ctx: ExtensionContext): boolean {
   return ctx.model?.api === ANTHROPIC_API;
@@ -27,6 +34,8 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
   let requestModel: string | undefined; // model field actually sent by the last provider request
   let timer: ReturnType<typeof setTimeout> | undefined;
   let nextPingAt: number | undefined;
+  // Tool calls whose timeout the guard shortened, by toolCallId, so the result can explain the kill.
+  const clampedTools = new Map<string, number>();
 
   function clearTimer() {
     if (timer) clearTimeout(timer);
@@ -143,13 +152,52 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
     }
   });
 
-  pi.on("tool_call", () => {
+  // Do not interrupt anything: make the tool stop before the cache window closes. Tools that accept a
+  // timeout are stopped by their own timeout and report a normal error result, so the next request is
+  // sent while the prefix is still cached.
+  pi.on("tool_call", (event, ctx) => {
     if (pingRunning) return { block: true, reason: "Tools are disabled during a keepalive ping." };
+    if (event.toolName !== "bash" && event.toolName !== "powershell") return;
+    if (!isAnthropic(ctx) || lastRequestAt === undefined) return;
+
+    const remainingMs = CACHE_WINDOW_MS - (Date.now() - lastRequestAt);
+    if (remainingMs < MIN_TOOL_BUDGET_MS) {
+      const left = Math.max(0, Math.round(remainingMs / 1000));
+      return {
+        block: true,
+        reason:
+          `The prompt cache expires in ${left}s. A command that may run longer would make the next request ` +
+          `rewrite the whole prefix, so start it in the background and check on it in a later turn, or split it.`,
+      };
+    }
+
+    const budget = Math.floor(remainingMs / 1000);
+    const declared = event.input.timeout;
+    if (typeof declared === "number" && declared > 0 && declared <= budget) return;
+    event.input.timeout = budget;
+    clampedTools.set(event.toolCallId, budget);
+    ctx.ui.notify(`cache guard: ${event.toolName} timeout limited to ${budget}s to keep the prompt cache alive`, "info");
+  });
+
+  pi.on("tool_result", (event) => {
+    const budget = clampedTools.get(event.toolCallId);
+    if (budget === undefined) return;
+    clampedTools.delete(event.toolCallId);
+    if (!event.isError) return;
+    const text = event.content
+      .filter((part) => part.type === "text")
+      .map((part) => part.text)
+      .join("\n");
+    // Only a kill by the clamped timeout needs the explanation; other failures keep their own error.
+    if (!text.includes(`timed out after ${budget} seconds`)) return;
+    return { content: [...event.content, { type: "text", text: GUARD_NOTE }] };
   });
 
   pi.on("agent_settled", (event, ctx) => {
     const wasPing = pingRunning;
     pingRunning = false;
+    // A clamped call that was aborted never reports a result, so drop any leftover bookkeeping.
+    clampedTools.clear();
     if (wasPing && event.aborted) {
       disable(ctx, "keepalive off: the ping was aborted");
       return;
@@ -160,6 +208,7 @@ export default function anthropicCacheKeepalive(pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     enabled = false;
     clearTimer();
+    clampedTools.clear();
   });
 
   pi.registerCommand("keepalive", {

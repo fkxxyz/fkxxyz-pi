@@ -26,6 +26,12 @@ function setup(api = "anthropic-messages") {
   };
   const emit = (name: string, event: any = {}) => handlers.get(name)!(event, ctx);
   const command = (args: string) => commands.get("keepalive").handler(args, ctx);
+  const toolCall = (name: string, input: any, toolCallId?: string) => {
+    const event = { toolName: name, toolCallId: toolCallId ?? "t1", input };
+    return { event, result: emit("tool_call", event) };
+  };
+  const toolResult = (text: string, isError: boolean, toolCallId = "t1") =>
+    emit("tool_result", { toolCallId, isError, content: [{ type: "text", text }] });
 
   // A real user run whose request is sent `streamSeconds` before the run settles.
   const userRun = (streamSeconds = 0) => {
@@ -42,7 +48,12 @@ function setup(api = "anthropic-messages") {
     emit("before_provider_request", { payload: {} });
     emit("agent_settled", { aborted: false });
   };
-  return { ctx, state, notes, sent, emit, command, userRun, pingRun };
+  return { ctx, state, notes, sent, emit, command, toolCall, toolResult, userRun, pingRun };
+}
+
+// The guard reads the real clock, and fake timers may land a millisecond off the requested advance.
+function nearSeconds(value: number, expected: number) {
+  expect(Math.abs(value - expected)).toBeLessThanOrEqual(1);
 }
 
 describe("Anthropic cache keepalive", () => {
@@ -228,5 +239,85 @@ describe("Anthropic cache keepalive", () => {
     userRun();
     jest.advanceTimersByTime(290 * SECOND);
     expect(sent).toEqual([PING_PROMPT]);
+  });
+
+  describe("cache-window timeout guard", () => {
+    test("limits an unbounded bash timeout to the rest of the window", async () => {
+      const { notes, command, toolCall, userRun } = setup();
+      await command("on");
+      userRun();
+      jest.advanceTimersByTime(64 * SECOND);
+
+      const { event } = toolCall("bash", { command: "long" });
+      nearSeconds(event.input.timeout, 231);
+      expect(event.input.command).toBe("long");
+      expect(notes.at(-1)).toContain("timeout limited to");
+    });
+
+    test("shortens a longer declared timeout and keeps a shorter one", async () => {
+      const { command, toolCall, userRun } = setup();
+      await command("on");
+      userRun();
+      jest.advanceTimersByTime(100 * SECOND);
+
+      nearSeconds(toolCall("bash", { command: "a", timeout: 600 }).event.input.timeout, 195);
+      expect(toolCall("bash", { command: "b", timeout: 30 }, "t2").event.input.timeout).toBe(30);
+    });
+
+    test("refuses to start a command when the window is gone", async () => {
+      const { command, toolCall, userRun } = setup();
+      await command("on");
+      userRun();
+      jest.advanceTimersByTime(295 * SECOND);
+
+      const { event, result } = toolCall("bash", { command: "long" });
+      expect(result).toMatchObject({ block: true });
+      expect(result.reason).toContain("prompt cache expires in 0s");
+      expect(event.input.timeout).toBeUndefined();
+    });
+
+    test("explains the timeout it caused, once", async () => {
+      const { command, toolCall, toolResult, userRun } = setup();
+      await command("on");
+      userRun();
+      jest.advanceTimersByTime(64 * SECOND);
+      const budget = toolCall("bash", { command: "long" }).event.input.timeout;
+
+      const patch = toolResult(`partial\nCommand timed out after ${budget} seconds`, true);
+      expect(patch.content).toHaveLength(2);
+      expect(patch.content[1].text).toContain("prompt cache expires five minutes");
+      expect(toolResult(`Command timed out after ${budget} seconds`, true)).toBeUndefined();
+    });
+
+    test("leaves other failures, other tools and other providers alone", async () => {
+      const { command, toolCall, toolResult, userRun } = setup();
+      await command("on");
+      userRun();
+      jest.advanceTimersByTime(64 * SECOND);
+
+      toolCall("bash", { command: "a" });
+      expect(toolResult("exit code 1", true)).toBeUndefined();
+      toolCall("bash", { command: "b" }, "t2");
+      expect(toolResult("done", false, "t2")).toBeUndefined();
+
+      const read = toolCall("read", { path: "x" }, "t3");
+      expect(read.result).toBeUndefined();
+      expect(read.event.input).toEqual({ path: "x" });
+
+      const other = setup("openai-responses");
+      other.userRun();
+      const untouched = other.toolCall("bash", { command: "a" });
+      expect(untouched.result).toBeUndefined();
+      expect(untouched.event.input).toEqual({ command: "a" });
+    });
+
+    test("guards even when keepalive was never turned on", () => {
+      const { toolCall, userRun } = setup();
+      userRun();
+      jest.advanceTimersByTime(200 * SECOND);
+      nearSeconds(toolCall("bash", { command: "a" }).event.input.timeout, 95);
+      jest.advanceTimersByTime(100 * SECOND);
+      expect(toolCall("bash", { command: "b" }, "t2").result).toMatchObject({ block: true });
+    });
   });
 });
